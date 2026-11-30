@@ -190,10 +190,39 @@ function closeSidePanels(keep = null) {
   if (keep !== "taglib" && tagLibActive) closeTagLib(false);
 }
 
+// 在标签库里预览关联视频：暂存当前选中项，关闭面板后恢复。
+let tagPreview = null;
+let tagShowPreview = true;
+let tagLibraryPreviewTime = 0;
+
+function previewTaggedVideo(file) {
+  if (!tagPreview) tagLibraryPreviewTime = $("player").currentTime;
+  tagPreview = file;
+  tagShowPreview = true;
+  updatePreviewToggleBtn();
+  updateWorkspace();
+  showVideoPreview(file);
+  if (smartTagActive) {
+    const focused = document.activeElement?.dataset.scanOpen === file.path;
+    renderScanResults();
+    if (focused) {
+      $("scanResults").querySelector(`[data-scan-open="${CSS.escape(file.path)}"]`)?.focus();
+    }
+  }
+}
+
+function restoreTagLibraryPreview() {
+  if (!tagPreview) return;
+  tagPreview = null;
+  if (state.selectedFile) showVideoPreview(state.selectedFile, false, tagLibraryPreviewTime);
+  else stopPlayer();
+}
+
 async function openSmartTag() {
   if (smartTagActive) { closeSmartTag(); return; }
   closeSidePanels("smart");
   smartTagActive = true;
+  tagShowPreview = state.showPreview;
   $("smartTagPanel").hidden = false;
   $("libraryControls").hidden = true;
   $("fileList").hidden = true;
@@ -213,6 +242,7 @@ async function openSmartTag() {
 
 function closeSmartTag(refocus = true) {
   smartTagActive = false;
+  restoreTagLibraryPreview();
   $("smartTagPanel").hidden = true;
   $("libraryControls").hidden = false;
   $("fileList").hidden = false;
@@ -226,6 +256,7 @@ function openTagLib() {
   if (tagLibActive) { closeTagLib(); return; }
   closeSidePanels("taglib");
   tagLibActive = true;
+  tagShowPreview = state.showPreview;
   $("tagLibPanel").hidden = false;
   $("libraryControls").hidden = true;
   $("fileList").hidden = true;
@@ -237,6 +268,7 @@ function openTagLib() {
 
 function closeTagLib(refocus = true) {
   tagLibActive = false;
+  restoreTagLibraryPreview();
   $("tagLibPanel").hidden = true;
   $("libraryControls").hidden = false;
   $("fileList").hidden = false;
@@ -247,26 +279,38 @@ function closeTagLib(refocus = true) {
 }
 
 async function loadVocabulary() {
-  const category = $("vocabCategory").value;
+  const request = ++vocabularyRequest;
   try {
-    const data = await api("/api/vocabulary" + (category ? "?category=" + encodeURIComponent(category) : ""));
+    const data = await api("/api/vocabulary");
+    if (request !== vocabularyRequest) return;
     vocabLabels = data.labels || [];
     renderVocabulary();
   } catch (e) {
-    $("vocabList").innerHTML = '<div class="detect-empty">加载本体库失败</div>';
+    if (request !== vocabularyRequest) return;
+    $("vocabList").textContent = "加载标签库失败：" + e.message;
   }
 }
 
 let vocabLinkedOpen = null;
-let vocabLinkedFiles = [];
+let vocabLinkedFiles = null;
+let vocabLinkedError = "";
+let vocabLinkedRequest = 0;
+let vocabularyRequest = 0;
 
 function renderVocabulary() {
-  $("tagVocabCount").textContent = vocabLabels.length + " 项";
+  const search = $("vocabSearch").value.trim().toLowerCase();
+  const category = $("vocabCategory").value;
+  const status = $("vocabStatusFilter").value;
+  const labels = vocabLabels.filter((label) =>
+    (!category || category === label.category) &&
+    (!status || label.enabled === (status === "enabled")) &&
+    (!search || [label.name, label.id, ...(label.prompts || [])].some((term) => term.toLowerCase().includes(search))));
+  $("tagVocabCount").textContent = `显示 ${labels.length} / ${vocabLabels.length} 个标签`;
   const catText = {property: "属性", object: "物体", person: "人物", scene: "场景", action: "动作"};
   const ruleText = {filename: "文件名", dirname: "目录", resolution: "分辨率", fps: "帧率",
     codec: "编码", duration: "时长", audio: "音轨", rotation: "旋转", detection: "检测",
-    vision: "视觉", object: "物体", face: "人脸", action: "动作", dinov2: "统一扫描", semantic: "统一扫描"};
-  $("vocabList").innerHTML = vocabLabels.length ? vocabLabels.map((l) => {
+    vision: "视觉", object: "物体", face: "人脸", action: "动作", semantic: "统一扫描", dinov2: "统一扫描"};
+  $("vocabList").innerHTML = labels.length ? labels.map((l) => {
     const count = l.linked_count || 0;
     const isOpen = vocabLinkedOpen === l.id;
     const scoreRule = l.category === "property" && ["vision", "object", "face", "action"].includes(l.rule);
@@ -274,25 +318,25 @@ function renderVocabulary() {
     const negN = (l.negative_samples || []).length;
     const calibrateBtn = scoreRule
       ? `<button class="vocab-calibrate-btn" data-vocab-calibrate="${esc(l.id)}" title="按反馈样本自动校准阈值">校准</button>` : "";
-    const linked = isOpen ? `<div class="vocab-linked-files">${vocabLinkedFiles.length
-      ? vocabLinkedFiles.map((f) => `<div class="vocab-linked-file" title="${esc(f)}">🎬 ${esc(f.split("/").pop())}</div>`).join("")
-      : '<div class="detect-empty">暂无视频打过此标签</div>'}</div>` : "";
+    const linked = isOpen ? `<div class="vocab-linked-files">${vocabLinkedFiles?.length
+      ? vocabLinkedFiles.map((f) => `<button type="button" class="vocab-linked-file" data-vocab-preview="${esc(f)}"><span>${esc(f)}</span><span>预览</span></button>`).join("")
+      : `<p role="status">${esc(vocabLinkedError || (vocabLinkedFiles === null ? "正在读取关联视频…" : "暂无关联视频"))}</p>`}</div>` : "";
     return `<div class="vocab-item ${l.enabled ? "" : "disabled"}">
       <span class="vocab-cat ${esc(l.category)}">${catText[l.category] || l.category}</span>
       <div class="vocab-item-main">
         <span class="vocab-item-name">${esc(l.name)}</span>
-        <span class="vocab-item-meta">· ${l.category === "property" ? (ruleText[l.rule] || l.rule) : "统一扫描"}${l.category === "property" ? ` · 阈值 ${l.threshold}` : ""} · 采纳 ${l.accepted || 0} / 纠正 ${l.rejected || 0}${scoreRule ? ` · 样本 +${posN}/-${negN}` : ""}</span>
+        <span class="vocab-item-meta">${l.category === "property" ? `${ruleText[l.rule] || l.rule} · 阈值 ${l.threshold}` : "统一扫描"} · 采纳 ${l.accepted || 0} / 纠正 ${l.rejected || 0}${scoreRule ? ` · 样本 +${posN}/-${negN}` : ""}</span>
       </div>
       ${calibrateBtn}
-      <button class="vocab-linked-btn ${isOpen ? "open" : ""}" data-vocab-linked="${esc(l.id)}" title="查看关联视频">关联 ${count}</button>
+      <button class="vocab-linked-btn ${isOpen ? "open" : ""}" type="button" data-vocab-linked="${esc(l.id)}" aria-expanded="${isOpen}" title="查看关联视频">关联 ${count}</button>
       <label class="vocab-toggle"><input type="checkbox" data-vocab-enable="${esc(l.id)}" ${l.enabled ? "checked" : ""}>启用</label>
       <span class="vocab-item-actions">
-        <button data-vocab-edit="${esc(l.id)}" title="编辑">✎</button>
-        <button class="danger" data-vocab-del="${esc(l.id)}" title="删除">✕</button>
+        <button data-vocab-edit="${esc(l.id)}" type="button" aria-label="编辑 ${esc(l.name)}">编辑</button>
+        <button class="danger" data-vocab-del="${esc(l.id)}" type="button" aria-label="删除 ${esc(l.name)}">删除</button>
       </span>
       ${linked}
     </div>`;
-  }).join("") : '<div class="detect-empty">该分类暂无标签</div>';
+  }).join("") : '<div class="tag-empty">没有符合条件的标签</div>';
   $("vocabList").querySelectorAll("[data-vocab-enable]").forEach((el) =>
     el.addEventListener("change", () => updateVocab(el.dataset.vocabEnable, {enabled: el.checked})));
   $("vocabList").querySelectorAll("[data-vocab-edit]").forEach((el) =>
@@ -320,14 +364,30 @@ function renderVocabulary() {
   $("vocabList").querySelectorAll("[data-vocab-linked]").forEach((el) =>
     el.addEventListener("click", async () => {
       const id = el.dataset.vocabLinked;
+      const request = ++vocabLinkedRequest;
+      vocabLinkedFiles = null;
+      vocabLinkedError = "";
       if (vocabLinkedOpen === id) {
         vocabLinkedOpen = null;
       } else {
         vocabLinkedOpen = id;
+        renderVocabulary();
         const label = vocabLabels.find((l) => l.id === id);
-        vocabLinkedFiles = await loadLinkedFiles(label ? label.name : id);
+        try {
+          const files = await loadLinkedFiles(label ? label.name : id, id);
+          if (request !== vocabLinkedRequest) return;
+          vocabLinkedFiles = files;
+        } catch (e) {
+          if (request !== vocabLinkedRequest) return;
+          vocabLinkedError = "读取关联视频失败：" + e.message;
+        }
       }
       renderVocabulary();
+    }));
+  $("vocabList").querySelectorAll("[data-vocab-preview]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const path = el.dataset.vocabPreview;
+      previewTaggedVideo({path, name: path.split("/").pop(), size: 0});
     }));
 }
 
@@ -544,6 +604,10 @@ async function loadVisionStatus() {
     el.classList.toggle("engine-off", !visionReady);
     el.title = Object.entries(engines)
       .map(([k, v]) => `${ENGINE_TEXT[k] || k}：${v.reason}`).join("\n");
+    $("tagEngineSummary").textContent = readyNames.length ? `引擎详情 · ${readyNames.length} 项就绪` : "引擎详情 · 均未就绪";
+    $("tagEngineDetails").innerHTML = Object.entries(engines).map(([key, engine]) =>
+      `<li>${esc(ENGINE_TEXT[key] || key)} · ${esc(engine.reason || "")}${engine.providers?.length ? `（${esc(engine.providers.join("、"))}）` : ""}</li>`).join("");
+
   } catch (e) {
     visionReady = false;
     $("tagVisionStatus").textContent = "识别引擎状态读取失败";
@@ -562,6 +626,7 @@ function setScanTask(which, state, text) {
 function syncScanControls() {
   const busy = recognitionRunning || tagMutationBusy;
   $("smartScanBtn").disabled = busy;
+  $("smartForceBtn").disabled = busy || !state.preferences?.smart_ai_enabled;
   $("scanPageSelect").disabled = busy;
   $("scanPageSize").disabled = busy;
   $("scanPageSizeMenuBtn").disabled = busy;
@@ -580,7 +645,7 @@ function syncScanControls() {
  *         完成后自动重扫当前页，把各引擎建议合并进同一列表。
  * 五个任务共用页码 / 每页数量，仅智能识别按钮触发执行。
  */
-async function runSmartRecognition(page = scanMeta.page) {
+async function runSmartRecognition(page = scanMeta.page, force = false) {
   if (recognitionRunning || tagMutationBusy || !smartTagActive) return;
   ensureScanResultsRoot();
   recognitionRunning = true;
@@ -622,20 +687,23 @@ async function runSmartRecognition(page = scanMeta.page) {
       const r = await api("/api/ai/scan", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({path: state.currentDir || "", page: scanMeta.page,
-          page_size: getPageSize(), force: false, engine}),
+          page_size: getPageSize(), force, engine}),
       });
       if (r.skipped) {
         setScanTask(engine, "off", engine === "face"
           ? "人脸标签未启用，请在「标签库」启用人脸检测规则" : r.reason);
         continue;
       }
-      await new Promise((resolve, reject) => pollVisionTask(r.taskId, {
+      const finished = await new Promise((resolve, reject) => pollVisionTask(r.taskId, {
         onDone: resolve, onFail: reject,
         onProgress: (t) => setScanTask(engine, "running", "识别中 · " + Math.round((t.progress || 0) * 100) + "%"),
       }));
-      setScanTask(engine, "done", "完成 · 已回填列表");
+      const counts = finished?.result?.engines?.[engine === "clip" ? "vision" : engine];
+      setScanTask(engine, counts?.failed ? "partial" : "done", counts
+        ? `成功 ${counts.scored} · 缓存 ${counts.cached} · 失败 ${counts.failed} · 跳过 ${counts.skipped}` : "完成 · 已回填列表");
       await runDirectoryScan(scanMeta.page);
-      if (state.selectedFile) loadPreviewBoxes(state.selectedFile.path);
+      const preview = tagPreview || state.selectedFile;
+      if (preview) loadPreviewBoxes(preview.path);
     } catch (e) {
       setScanTask(engine, "failed", e.message || String(e));
     }
@@ -646,7 +714,7 @@ async function runSmartRecognition(page = scanMeta.page) {
 function finishRecognition() {
   recognitionRunning = false;
   renderScanResults();
-  const failures = $("scanTaskProgress").querySelectorAll(".state-failed").length;
+  const failures = $("scanTaskProgress").querySelectorAll(".state-failed, .state-partial").length;
   $("scanStatus").textContent = `识别已结束 · 保留 ${scanItems.length} 个视频结果 · ${pendingScanSuggestions().length} 个待添加标签`
     + (failures ? ` · ${failures} 项任务失败，请查看上方进度` : "");
   if (pendingRecognitionPage !== null && smartTagActive) {
@@ -656,36 +724,25 @@ function finishRecognition() {
   }
 }
 
-function pollVisionTask(taskId, cb = {}) {
-  let tries = 0;
-  const timer = setInterval(async () => {
-    tries++;
+function pollVisionTask(taskId, cb) {
+  const poll = async () => {
     try {
-      const { tasks } = await api("/api/tasks");
-      const t = tasks.find((x) => x.id === taskId);
-      if (t && (t.status === "done" || t.status === "failed")) {
-        clearInterval(timer);
-        if (t.status === "done") {
-          cb.onDone?.();
-        } else {
-          const err = t.error || "未知错误";
-          toast("视觉识别失败：" + err, true);
-          cb.onFail?.(err);
-        }
-      } else if (!t) {
-        clearInterval(timer);
-        cb.onFail?.("任务记录已丢失");
-      } else if (tries > 240) {
-        clearInterval(timer);
-        cb.onFail?.("超时");
-      } else {
-        cb.onProgress?.(t);
+      const task = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+      if (task.status === "done") {
+        cb.onDone?.(task);
+        return;
       }
+      if (task.status === "failed") {
+        cb.onFail?.(task.error || "识别失败");
+        return;
+      }
+      cb.onProgress?.(task);
+      setTimeout(poll, 1500);
     } catch (e) {
-      clearInterval(timer);
-      cb.onFail?.(e.message);
+      cb.onFail(e.message);
     }
-  }, 1500);
+  };
+  setTimeout(poll, 1500);
 }
 
 /* ---------- 目录批量扫描（分页） ---------- */
@@ -812,12 +869,23 @@ function renderScanResults() {
   $("scanPageInfo").textContent = `第 ${scanMeta.page} / ${scanMeta.pages} 页 · 共 ${scanMeta.total} 个`;
   syncScanControls();
   $("scanRetainedCount").textContent = `已保留 ${scanItems.length} 个视频结果 · ${pendingScanSuggestions().length} 个待添加标签；翻页、关闭面板和刷新均保留，点击清空移除结果。`;
+  $("scanFilters").hidden = !scanItems.length;
   if (!scanItems.length) {
     box.innerHTML = '<div class="detect-empty">暂无结果，点击「🚀 智能识别」开始</div>';
     return;
   }
-  const currentPath = state.selectedFile && state.selectedFile.path;
-  const rows = scanItems.slice().sort((a, b) => b.suggestions.length - a.suggestions.length);
+  const currentPath = (tagPreview || state.selectedFile)?.path;
+  $("scanFilters").hidden = false;
+  const query = $("scanSearch").value.trim().toLowerCase();
+  const filter = $("scanResultFilter").value;
+  const rows = scanItems.filter(item => {
+    const saved = new Set((item.tags || []).map(t => t.name));
+    const pending = item.suggestions.some(t => !saved.has(t.name));
+    return (!query || [item.name, item.path, ...(item.tags || []).map(t => t.name), ...item.suggestions.map(t => t.name)].some(t => t.toLowerCase().includes(query)))
+      && (!filter || (filter === "pending" ? pending : saved.size > 0));
+  }).sort((a, b) => b.suggestions.length - a.suggestions.length);
+  $("scanResultCount").textContent = `显示 ${rows.length} / ${scanItems.length} 个视频`;
+  if (!rows.length) { box.innerHTML = '<div class="tag-empty">没有符合条件的视频</div>'; return; }
   box.innerHTML = rows.map((item) => {
     const accepted = new Set((item.tags || []).map((t) => t.name));
     const isCurrent = item.path === currentPath;
@@ -876,20 +944,13 @@ function renderScanResults() {
 }
 
 async function previewScanFile(path) {
-  if (state.files.some(file => file.path === path)) return selectFile(path);
   const item = scanItems.find(item => item.path === path);
-  if (!item) return;
-  state.selectedFile = {path, name: item.name};
-  await showVideoPreview(state.selectedFile);
-  updateWorkspace();
-  renderScanResults();
+  if (item) previewTaggedVideo({path: item.path, name: item.name, size: 0});
 }
 
-async function loadLinkedFiles(name) {
-  try {
-    const r = await api("/api/tags/files?name=" + encodeURIComponent(name));
-    return r.files || [];
-  } catch (e) { return []; }
+async function loadLinkedFiles(name, labelId) {
+  const r = await api("/api/tags/files?" + new URLSearchParams({name, label_id: labelId}));
+  return r.files || [];
 }
 
 /* ---------- 视频查重 ---------- */
@@ -1344,7 +1405,7 @@ function applyFileExtensionFilter() {
   }
   if (state.selectedFile && !visiblePaths.has(state.selectedFile.path)) {
     state.selectedFile = null;
-    if (!dedupActive) stopPlayer();
+    if (!dedupActive && !tagPreview) stopPlayer();
   }
   renderFiles();
   updateBatchCount();
@@ -1557,6 +1618,16 @@ function updateWorkspace() {
     $("emptyPreviewHint").hidden = true;
     return;
   }
+  if (smartTagActive || tagLibActive) {
+    const visible = !!(tagPreview || state.selectedFile) && tagShowPreview;
+    $("previewArea").hidden = !visible;
+    $("selectedPanel").hidden = true;
+    $("emptyState").hidden = visible;
+    $("emptyPreviewMessage").textContent = !tagShowPreview ? "视频预览已隐藏" :
+      (smartTagActive ? "点击左侧视频在这里预览" : "展开标签的关联视频即可预览");
+    $("emptyPreviewHint").hidden = true;
+    return;
+  }
   const hasPreview = !!state.selectedFile;
   const hasChecked = state.checked.size > 0;
   $("previewArea").hidden = !hasPreview || !state.showPreview;
@@ -1689,13 +1760,20 @@ function renderPreviewBoxes() {
     const diff = Math.abs(frames[i].t - player.currentTime);
     if (diff < best) { best = diff; nearest = i; }
   }
+  // 抽样框只在该采样点附近显示，不能跨越无物体的镜头。
+  if (best > 0.5) {
+    if (overlay.firstChild) overlay.replaceChildren();
+    state.previewBoxFrame = -1;
+    return;
+  }
   if (nearest === state.previewBoxFrame) return;
   state.previewBoxFrame = nearest;
   const cw = player.clientWidth, ch = player.clientHeight;
   const scale = Math.min(cw / player.videoWidth, ch / player.videoHeight);
   const dispW = player.videoWidth * scale, dispH = player.videoHeight * scale;
   const offX = (cw - dispW) / 2, offY = (ch - dispH) / 2;
-  overlay.innerHTML = frames[nearest].objects.map((o) => {
+  const minScore = state.preferences?.box_min_score ?? 0.25;
+  overlay.innerHTML = frames[nearest].objects.filter((o) => o.score >= minScore).map((o) => {
     const [x1, y1, x2, y2] = o.box || [];
     if ([x1, y1, x2, y2].some((v) => typeof v !== "number")) return "";
     const left = offX + x1 * dispW, top = offY + y1 * dispH;
@@ -2272,6 +2350,12 @@ $("smartTagCloseBtn").addEventListener("click", closeSmartTag);
 $("tagLibBtn").addEventListener("click", openTagLib);
 $("tagLibCloseBtn").addEventListener("click", closeTagLib);
 // 单一入口：一次点击运行两项任务，结果都回填同一个列表
+$("smartForceBtn").addEventListener("click", () => runSmartRecognition(scanMeta.page, true));
+$("scanSearch").addEventListener("input", renderScanResults);
+$("scanResultFilter").addEventListener("change", renderScanResults);
+$("vocabSearch").addEventListener("input", renderVocabulary);
+$("vocabCategory").addEventListener("change", renderVocabulary);
+$("vocabStatusFilter").addEventListener("change", renderVocabulary);
 $("smartScanBtn").addEventListener("click", () => runSmartRecognition(scanMeta.page));
 $("scanClearBtn").addEventListener("click", clearScanResults);
 $("scanAcceptAllBtn").addEventListener("click", acceptAllScanSuggestions);
@@ -2331,17 +2415,25 @@ $("dedupResults").addEventListener("change", ({ target }) => {
 });
 $("dedupExactOnly").addEventListener("change", updateDedupControls);
 $("playRangeBtn").addEventListener("click", playRange);
+
+function previewEnabled() {
+  if (dedupActive) return dedupShowPreview;
+  if (smartTagActive || tagLibActive) return tagShowPreview;
+  return state.showPreview;
+}
+
 function updatePreviewToggleBtn() {
-  const visible = dedupActive ? dedupShowPreview : state.showPreview;
+  const visible = previewEnabled();
   $("previewToggleBtn").textContent = visible ? "🎬 隐藏预览" : "🎬 显示预览";
 }
 $("previewToggleBtn").addEventListener("click", () => {
   if (dedupActive) dedupShowPreview = !dedupShowPreview;
+  else if (smartTagActive || tagLibActive) tagShowPreview = !tagShowPreview;
   else {
     state.showPreview = !state.showPreview;
     localStorage.setItem("showPreview", state.showPreview ? "1" : "0");
   }
-  if (!(dedupActive ? dedupShowPreview : state.showPreview)) $("player").pause();
+  if (!previewEnabled()) $("player").pause();
   updatePreviewToggleBtn();
   updateWorkspace();
 });

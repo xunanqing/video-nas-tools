@@ -89,8 +89,8 @@ def r_codec(label: dict, rel: str, info: dict | None, detection: dict | None) ->
     if not info or not info.get("codec"):
         return None
     codec = str(info["codec"]).lower()
-    text = _text_of(label).lower()
-    # h264/avc、hevc/h265 互认
+    text = _text_of(label).lower().replace(".", "")
+    # h264/H.264/avc、hevc/h265/H.265 互认
     if ("h264" in text or "avc" in text) and codec in ("h264", "avc"):
         return 0.98
     if ("hevc" in text or "h265" in text) and codec in ("hevc", "h265"):
@@ -223,12 +223,17 @@ RULES = {
 }
 
 
-def suggest(rel: str, info: dict | None = None, detection: dict | None = None) -> list:
+def suggest(rel: str, info: dict | None = None, detection: dict | None = None,
+            labels: list[dict] | None = None) -> list:
     """按本体库生成建议；info/detection 为空时只跑轻量规则。"""
     result = []
     all_labels = vocabulary.list_labels()
-    labels = [label for label in all_labels if label.get("enabled", True)]
+    if labels is None:
+        labels = vocabulary.list_labels(enabled_only=True)
     for label in labels:
+        # 停用标签不产生任何建议（labels 传入时也需显式过滤）。
+        if not label.get("enabled", True):
+            continue
         if label.get("category") in ("object", "person", "scene", "action"):
             from . import smart_labels
             match = smart_labels.unified_match(label, rel, detection)

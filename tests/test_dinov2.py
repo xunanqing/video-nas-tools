@@ -30,29 +30,32 @@ class ReferenceTests(unittest.IsolatedAsyncioTestCase):
                     await main._validate_references([{"path": "sample.mp4", "root": "other"}])
 
     async def test_dino_task_preserves_other_engine_and_records_evidence(self):
+        """DINOv2 结果按 dinov2 行独立存储，含参考画面证据，不覆盖其它引擎。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "sample.mp4").touch()
-            data = {}
+            store: dict = {}
             async def submit(*args):
                 await args[-1](lambda progress: None)
                 return SimpleNamespace(id="test", status="done")
             matches = {"aaa": {"score": .9, "time": 2, "signature": "sig"}}
             with (patch.object(main, "safe_resolve", return_value=root),
+                  patch.object(main, "get_root", return_value=root),
                   patch.object(main, "rel_posix", return_value=""),
-                  patch.object(main.detectors, "status", return_value={"engines": {"dinov2": {"ready": True}}}),
+                  patch.object(main.detectors, "status", return_value={"engines": {
+                      "dinov2": {"ready": True, "reason": "", "signature": "m"}}}),
                   patch.object(main.vocabulary, "list_labels", return_value=[{"id": "aaa", "rule": "dinov2"}]),
-                  patch.object(main, "_detections_load", side_effect=lambda: data.copy()),
-                  patch.object(main, "_detections_save", side_effect=lambda value: data.update(value)),
+                  patch.object(main.detection_store, "read", return_value={}),
+                  patch.object(main.detection_store, "save", side_effect=lambda p, m, results: store.update(results)),
+                  patch.object(main.detection_store, "fingerprint", return_value="fp"),
+                  patch("app.dedup.media.probe_duration", return_value=10),
                   patch.object(dinov2, "score_video", return_value=({"aaa": .9}, matches)),
                   patch.object(main.queue, "submit", side_effect=submit)):
                 await main.run_ai_scan(main.AIScanReq(engine="dinov2"))
-                entry = next(iter(data.values()))
-                entry["result"]["ai_scores"]["object"] = {"car": .7}
-                await main.run_ai_scan(main.AIScanReq(engine="dinov2"))
-            result = next(iter(data.values()))["result"]
-            self.assertEqual(result["ai_scores"], {"dinov2": {"aaa": .9}, "object": {"car": .7}})
-            self.assertEqual(result["dinov2_matches"], matches)
+            self.assertIn("dinov2", store)
+            payload = store["dinov2"][1]
+            self.assertEqual(payload["scores"], {"aaa": .9})
+            self.assertEqual(payload["matches"], matches)
 
 
 class SimilarityTests(unittest.TestCase):

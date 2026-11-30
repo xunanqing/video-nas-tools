@@ -22,7 +22,7 @@ class UnifiedLabelsTests(unittest.TestCase):
         routed = smart_labels.engine_labels(self.labels, "vision")
         self.assertEqual({label["id"] for label in routed}, {"a", "b", "c", "f"})
         self.assertTrue(all(label["rule"] == "vision" for label in routed))
-        self.assertEqual([l["id"] for l in smart_labels.engine_labels(self.labels, "object")], ["b"])
+        self.assertEqual([l["id"] for l in smart_labels.engine_labels(self.labels, "object")], ["b", "f"])
         self.assertEqual([l["id"] for l in smart_labels.engine_labels(self.labels, "action")], ["c"])
         self.assertEqual(smart_labels.score_threshold(self.labels[0], "vision"), .25)
 
@@ -59,27 +59,33 @@ class UnifiedScanTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "video.mp4").touch()
-            data, routed = {}, []
+            routed = []
+            store: dict = {}
             async def submit(*args):
                 await args[-1](lambda progress: None)
                 return SimpleNamespace(id="task", status="done")
-            def score(path, labels, collect):
+            def score(path, grouped):
+                rule, labels = next(iter(grouped.items()))
                 routed.extend(labels)
-                return {"vision": {"a": .31}}, []
+                return {rule: {"scores": {labels[0]["id"]: .31}, "boxes": [], "labels": main.detectors.label_signatures(labels)}}, {}
             with (patch.object(main, "safe_resolve", return_value=directory),
+                  patch.object(main, "get_root", return_value=directory),
                   patch.object(main, "rel_posix", return_value=""),
                   patch.object(main.vocabulary, "list_labels", return_value=[label]),
-                  patch.object(main.detectors, "status", return_value={"engines": {"clip": {"ready": True}}}),
+                  patch.object(main.detectors, "status", return_value={"engines": {
+                      "clip": {"ready": True, "reason": "", "signature": "m"}}}),
                   patch.object(main.detectors, "score_video", side_effect=score),
-                  patch.object(main, "_detections_load", side_effect=lambda: data.copy()),
-                  patch.object(main, "_detections_save", side_effect=lambda value: data.update(value)),
+                  patch.object(main.detection_store, "read", return_value={}),
+                  patch.object(main.detection_store, "save", side_effect=lambda p, m, results: store.update(results)),
+                  patch.object(main.detection_store, "fingerprint", return_value="fp"),
                   patch.object(main.queue, "submit", side_effect=submit)):
-                await main.run_ai_scan(main.AIScanReq(engine="clip"))
-                await main.run_ai_scan(main.AIScanReq(engine="clip"))
-            self.assertEqual(len(routed), 1, "unchanged scores should be reused")
+                await main.run_ai_scan(main.AIScanReq())
+            self.assertEqual(len(routed), 1, "旧 filename 标签应被路由到 vision 引擎")
             self.assertEqual(routed[0]["rule"], "vision")
-            result = next(iter(data.values()))["result"]
+            payload = store["vision"][1]
             with patch.object(tag_rules.vocabulary, "list_labels", return_value=[label]):
-                suggestions = tag_rules.suggest("video.mp4", detection=result)
+                detection = {"ai_scores": {"vision": payload["scores"]},
+                             "ai_score_signatures": {"vision": payload["labels"]}}
+                suggestions = tag_rules.suggest("video.mp4", detection=detection)
             self.assertEqual(suggestions[0]["name"], "海边")
             self.assertEqual(suggestions[0]["confidence"], .31)

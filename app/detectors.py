@@ -12,11 +12,15 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import os
 import threading
 from pathlib import Path
 
 from .config import DATA_DIR
+from . import vision
 
 MODEL_DIR = Path(
     os.environ.get("VIDEO_NAS_DETECT_DIR")
@@ -24,11 +28,12 @@ MODEL_DIR = Path(
 )
 OBJECT_FILE = "object.onnx"     # YOLOv8n COCO，约 12MB
 FACE_FILE = "face.onnx"         # YOLOv8n-face，约 12MB
-MODEL_VERSION = "detector-yolov8-v2-nms"
+MODEL_VERSION = "detector-yolov8-v2"
 INPUT_SIZE = 640
 MAX_FRAMES = 5
 MIN_CONFIDENCE = 0.25
-ACTION_MIN_FRAMES = 2           # 动作至少连续 2 帧命中，降低单帧误报
+ACTION_MIN_FRAMES = 2
+LOGGER = logging.getLogger(__name__)
 
 # COCO 80 类，顺序与 Ultralytics 导出一致
 COCO_NAMES = [
@@ -66,70 +71,76 @@ ZH_TO_COCO = {
 }
 
 _lock = threading.Lock()
-_sessions: dict[str, object] = {}
+_sessions: dict[str, tuple] = {}
 
 
 # ---------- 状态 ----------
 
-def _packages() -> list[str]:
-    missing = []
-    for name in ("onnxruntime", "numpy"):
-        try:
-            __import__(name)
-        except ImportError:
-            missing.append(name)
-    return missing
+ENGINE_RULE = {"clip": "vision", "object": "object", "face": "face", "action": "action",
+               "dinov2": "dinov2"}
 
 
 def status() -> dict:
-    """各引擎就绪状态，供任务 2 前端展示。"""
-    from . import vision
-
-    missing = _packages()
+    """加载模型并用测试张量验证输出；只有验证通过的引擎标记就绪。"""
     clip = vision.status()
-    object_ready = not missing and (MODEL_DIR / OBJECT_FILE).is_file()
-    face_ready = not missing and (MODEL_DIR / FACE_FILE).is_file()
     engines = {
-        "clip": {"ready": clip["ready"], "reason": clip["reason"],
-                 "version": clip["version"]},
-        "object": {"ready": object_ready,
-                   "reason": "YOLO 物体检测就绪" if object_ready else
-                   ("缺少可选依赖：" + "、".join(missing) if missing else
-                    f"缺少模型文件：{OBJECT_FILE}"),
-                   "model": OBJECT_FILE},
-        "face": {"ready": face_ready,
-                 "reason": "人脸检测就绪（默认关闭，隐私敏感）" if face_ready else
-                 ("缺少可选依赖：" + "、".join(missing) if missing else
-                  f"缺少模型文件：{FACE_FILE}"),
-                 "model": FACE_FILE},
-        "action": {"ready": clip["ready"],
-                   "reason": "CLIP 多帧时序就绪" if clip["ready"] else clip["reason"],
-                   "version": clip["version"]},
+        "clip": {key: clip[key] for key in ("ready", "reason", "version", "signature", "providers")},
+        "action": {key: clip[key] for key in ("ready", "reason", "version", "signature", "providers")},
     }
+    for name, filename in (("object", OBJECT_FILE), ("face", FACE_FILE)):
+        try:
+            if not (MODEL_DIR / filename).is_file():
+                raise FileNotFoundError(f"缺少模型文件：{filename}")
+            signature, session = _session(name, filename)
+            engines[name] = {"ready": True, "reason": "模型已通过推理检查", "model": filename,
+                             "signature": signature, "providers": session.get_providers()}
+        except Exception as exc:
+            engines[name] = {"ready": False, "reason": f"模型不可用：{exc}"[:260],
+                             "model": filename, "signature": None, "providers": []}
     from . import dinov2
-    engines["dinov2"] = dinov2.status()
+    dino = dinov2.status()
+    engines["dinov2"] = {"ready": bool(dino.get("ready")),
+                         "reason": dino.get("reason", ""),
+                         "version": dino.get("version"),
+                         "signature": dino.get("signature"),
+                         "providers": []}
     return {"engines": engines, "model_dir": str(MODEL_DIR),
             "any_ready": any(e["ready"] for e in engines.values()),
             "input_size": INPUT_SIZE, "max_frames": MAX_FRAMES}
 
 
-# ---------- 引擎 ----------
-
 def _session(name: str, filename: str):
+    import numpy as np
+    import onnxruntime as ort
+
+    path = MODEL_DIR / filename
+    signature = vision.model_signature(MODEL_VERSION, [path])
     with _lock:
-        if name not in _sessions:
-            import onnxruntime as ort
+        cached = _sessions.get(name)
+        if cached and cached[0] == signature:
+            if cached[2]:
+                raise RuntimeError(cached[2])
+            return signature, cached[1]
+        try:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 2
             providers = ["CPUExecutionProvider"]
-            try:
-                if "CUDAExecutionProvider" in ort.get_available_providers():
-                    providers.insert(0, "CUDAExecutionProvider")
-            except Exception:  # noqa: BLE001
-                pass
-            _sessions[name] = ort.InferenceSession(
-                str(MODEL_DIR / filename), opts, providers=providers)
-        return _sessions[name]
+            if "CUDAExecutionProvider" in ort.get_available_providers():
+                providers.insert(0, "CUDAExecutionProvider")
+            session = ort.InferenceSession(str(path), opts, providers=providers)
+            inputs = session.get_inputs()
+            if len(inputs) != 1 or inputs[0].type != "tensor(float)":
+                raise ValueError("需要单个 float32 NCHW 图片输入")
+            outputs = session.run(None, {inputs[0].name: np.zeros(
+                (1, 3, INPUT_SIZE, INPUT_SIZE), dtype=np.float32)})
+            if len(outputs) != 1:
+                raise ValueError("需要单个 YOLO 原始输出张量（关闭导出 NMS）")
+            _raw_predictions(outputs[0], name == "face")
+        except Exception as exc:
+            _sessions[name] = (signature, None, str(exc))
+            raise
+        _sessions[name] = (signature, session, None)
+        return signature, session
 
 
 COCO_TO_ZH: dict[str, str] = {}
@@ -138,8 +149,41 @@ for _zh, _en in ZH_TO_COCO.items():
 COCO_TO_ZH["face"] = "人脸"
 
 
+def _raw_predictions(out, face_only: bool):
+    import numpy as np
+
+    arr = np.asarray(out)
+    if arr.ndim == 3 and arr.shape[0] == 1:
+        arr = arr[0]
+    channels = (5, 6) if face_only else (4 + len(COCO_NAMES),)
+    if arr.ndim != 2:
+        raise ValueError(f"不支持的 YOLO 输出形状：{arr.shape}")
+    if arr.shape[0] not in channels and arr.shape[1] in channels:
+        arr = arr.T
+    if arr.shape[0] not in channels or not arr.shape[1] or not np.isfinite(arr).all():
+        raise ValueError(f"不支持的 YOLO 输出形状或数值：{arr.shape}")
+    boxes, scores = arr[:4], arr[4:]
+    if face_only and len(scores) == 2:
+        scores = scores[:1] * scores[1:2]
+    if np.max(np.abs(boxes)) > 2:
+        boxes = boxes / INPUT_SIZE
+    return boxes, scores
+
+
+def _overlaps(a, b, limit: float = 0.5) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    width = max(0, min(ax + aw / 2, bx + bw / 2) - max(ax - aw / 2, bx - bw / 2))
+    height = max(0, min(ay + ah / 2, by + bh / 2) - max(ay - ah / 2, by - bh / 2))
+    intersection = width * height
+    return intersection > limit * (aw * ah + bw * bh - intersection)
+
+
 def suppress_duplicate_boxes(items, center=False, threshold=0.5):
-    """Class-aware NMS: retain separate objects while removing overlapping anchors."""
+    """同类 NMS：保留不同物体与不同类别，剔除重叠的重复锚点。
+
+    ``center=True`` 时 box 视为 [cx, cy, w, h]，否则视为 [x1, y1, x2, y2]。
+    """
     def corners(item):
         a, b, c, d = item["box"]
         return (a - c / 2, b - d / 2, a + c / 2, b + d / 2) if center else (a, b, c, d)
@@ -157,7 +201,7 @@ def suppress_duplicate_boxes(items, center=False, threshold=0.5):
                 continue
             a, b, c, d = corners(old)
             intersection = max(0, min(x2, c) - max(x1, a)) * max(0, min(y2, d) - max(y1, b))
-            union = (x2-x1)*(y2-y1) + (c-a)*(d-b) - intersection
+            union = (x2 - x1) * (y2 - y1) + (c - a) * (d - b) - intersection
             if union > 0 and intersection / union > threshold:
                 duplicate = True
                 break
@@ -169,74 +213,39 @@ def suppress_duplicate_boxes(items, center=False, threshold=0.5):
 
 
 def clean_preview_frames(result):
-    """Clean cached boxes too; legacy face boxes used the wrong coordinate units."""
+    """清洗历史缓存的预览框：旧版人脸框坐标单位错误，需丢弃并做同类去重。"""
     current = (result.get("ai_box_versions") or {}).get("face") == MODEL_VERSION
     return [{"t": frame["t"], "objects": suppress_duplicate_boxes([
         obj for obj in frame.get("objects", []) if current or obj.get("name") != "face"])}
         for frame in result.get("ai_boxes", [])]
 
 
-def _decode_detections(out, face_only: bool = False,
-                       min_score: float = MIN_CONFIDENCE) -> list[dict]:
-    """解码 YOLOv8 输出，返回检测框列表。
-
-    每项 ``{name, score, box:[cx, cy, w, h]}``，box 为相对 letterbox 画布的
-    归一化坐标；保留同类多框，供预览叠加显示。
-    """
+def _decode_detections(out, face_only: bool = False, min_score: float = MIN_CONFIDENCE):
+    """每个类别保留最高分；同类预览框按 IoU 去重，限制单帧框数。"""
     import numpy as np
 
-    arr = np.asarray(out)
-    while arr.ndim > 1 and arr.shape[0] == 1:
-        arr = arr[0]
-    if arr.ndim != 2:
-        return []
-    # 统一成 [C, N]（YOLOv8 导出为 84×8400）
-    if arr.shape[0] > arr.shape[1]:
-        arr = arr.T
-    channels, _anchors = arr.shape[0], arr.shape[1]
-    if channels < 5:
-        return []
-    boxes = arr[:4]
-    # The installed object model emits normalized coordinates; face emits pixels.
-    if np.max(np.abs(boxes)) > 2:
-        boxes = boxes / INPUT_SIZE
-    scores = arr[4]
-    classes = None
-    if channels > 5:
-        if face_only:
-            # 人脸模型常见 [4 box, 1 obj, 1 cls]；取 obj*cls
-            scores = arr[4] * arr[5]
-        else:
-            # COCO 模型 [4 box, 80 cls]，取每列类别概率与类别下标
-            classes = np.argmax(arr[4:], axis=0)
-            scores = np.max(arr[4:], axis=0)
-    keep = scores >= min_score
-    if not np.any(keep):
-        return []
-    result: list[dict] = []
-    idxs = np.nonzero(keep)[0]
-    for i in idxs[np.argsort(-scores[idxs])]:
-        if face_only:
-            name = "face"
-        elif classes is not None:
-            ci = int(classes[i])
-            name = COCO_NAMES[ci] if ci < len(COCO_NAMES) else str(ci)
-        else:
+    boxes, scores = _raw_predictions(out, face_only)
+    valid = (boxes[2] > 0) & (boxes[3] > 0)
+    classes = np.argmax(scores, axis=0)
+    confidence = np.max(scores, axis=0)
+    names = ("face",) if face_only else COCO_NAMES
+    maxima = np.zeros(len(names), dtype=np.float32)
+    np.maximum.at(maxima, classes[valid], confidence[valid])
+    peak = {name: float(score) for name, score in zip(names, maxima) if score > 0}
+    candidates = np.flatnonzero(valid & (confidence >= min_score))
+    selected: dict[str, list] = {}
+    result = []
+    for index in candidates[np.argsort(-confidence[candidates])[:300]]:
+        name = names[classes[index]]
+        box = tuple(float(value) for value in boxes[:, index])
+        siblings = selected.setdefault(name, [])
+        if any(_overlaps(box, previous) for previous in siblings):
             continue
-        cx, cy, bw, bh = (float(v) for v in boxes[:, i])
-        if bw <= 0 or bh <= 0:
-            continue
-        result.append({"name": name, "score": float(scores[i]),
-                       "box": [cx, cy, bw, bh]})
-    return suppress_duplicate_boxes(result, center=True)
-
-
-def _decode_yolo(out, face_only: bool = False) -> dict[str, float]:
-    """兼容原调用：返回 {类别名: 最高置信度}。"""
-    result: dict[str, float] = {}
-    for item in _decode_detections(out, face_only):
-        result.setdefault(item["name"], item["score"])
-    return result
+        siblings.append(box)
+        result.append({"name": name, "score": float(confidence[index]), "box": box})
+        if len(result) >= 100:
+            break
+    return peak, result
 
 
 def _letterbox_box_to_frame(box: list[float], geom: dict,
@@ -255,63 +264,40 @@ def _letterbox_box_to_frame(box: list[float], geom: dict,
     ]
 
 
-def _detect_frames(path: Path, engine_name: str, filename: str,
-                   samples: int, face_only: bool = False,
-                   collect_boxes: bool = False,
-                   min_score: float = MIN_CONFIDENCE):
-    """对视频抽帧跑检测，跨帧取每个类别的最高分。
-
-    collect_boxes=True 时额外返回带时间戳的检测框，坐标已还原到原视频
-    画面并归一化到 0~1，可直接按百分比叠加在播放器上。
-    """
+def _detect_frames(engine_name: str, duration: float, samples: int,
+                   frames_rgb: bytes, geometry: tuple):
     import numpy as np
     from .dedup import media
 
-    duration = media.probe_duration(path)
-    raw = media.extract_rgb_frames_contain(
-        path, duration, samples, size=INPUT_SIZE, decode_mode="auto")
-    arr = np.frombuffer(raw, dtype=np.uint8).reshape(samples, INPUT_SIZE, INPUT_SIZE, 3)
+    face = engine_name == "face"
+    filename = FACE_FILE if face else OBJECT_FILE
+    _, session = _session(engine_name, filename)
+    input_name = session.get_inputs()[0].name
+    arr = np.frombuffer(frames_rgb, dtype=np.uint8).reshape(samples, INPUT_SIZE, INPUT_SIZE, 3)
     arr = np.ascontiguousarray(arr.transpose(0, 3, 1, 2).astype(np.float32) / 255.0)
-    sess = _session(engine_name, filename)
-    inputs = sess.get_inputs()
-    outputs = sess.get_outputs()
-    output_names = [o.name for o in outputs]
-    times = media.sample_times(duration, samples)
-    geom = None
-    width = height = 0
-    if collect_boxes:
-        width, height = media.probe_video_size(path)
-        geom = media.contain_geometry(width, height, INPUT_SIZE)
+    width, height, geom = geometry
     result: dict[str, float] = {}
     frames: list[dict] = []
-    # 逐帧推理：导出模型 batch 维动态，逐帧更稳妥且便于跨帧取最高分
-    for index in range(samples):
-        feed = {inputs[0].name: arr[index:index + 1]}
-        for item in inputs[1:]:
-            name = item.name.lower()
-            if "imgsz" in name or "shape" in name:
-                feed[item.name] = np.array([[INPUT_SIZE, INPUT_SIZE]], dtype=np.float32)
-            elif "ratio" in name or "scale" in name:
-                feed[item.name] = np.ones((1, 2), dtype=np.float32)
-        objects: list[dict] = []
-        for out in sess.run(output_names, feed):
-            for item in _decode_detections(out, face_only, min_score):
-                result[item["name"]] = max(result.get(item["name"], 0.0), item["score"])
-                if not collect_boxes:
-                    continue
-                box = _letterbox_box_to_frame(item["box"], geom, width, height)
-                objects.append({"name": item["name"],
-                                "label": COCO_TO_ZH.get(item["name"], item["name"]),
+    for index, timestamp in enumerate(media.sample_times(duration, samples)):
+        out = session.run(None, {input_name: arr[index:index + 1]})[0]
+        scores, boxes = _decode_detections(out, face, min_score=0.01)
+        for name, score in scores.items():
+            result[name] = max(result.get(name, 0.0), score)
+        objects = []
+        for item in boxes:
+            name = item["name"]
+            box = _letterbox_box_to_frame(item["box"], geom, width, height)
+            if box[0] < box[2] and box[1] < box[3]:
+                objects.append({"name": name, "label": COCO_TO_ZH.get(name, name),
                                 "score": round(item["score"], 3), "box": box})
-        if objects:
-            frames.append({"t": round(times[index], 3), "objects": objects})
-    if collect_boxes:
-        return result, frames
-    return result
+        frames.append({"t": round(timestamp, 3), "objects": objects})
+    return result, frames
 
 
 def _label_keys(label: dict) -> set[str]:
     """把本体库标签的 prompts/name 映射为 COCO 类别名集合。"""
+    if label["rule"] == "face":
+        return {"face"}
     keys: set[str] = set()
     for text in [label.get("name", ""), *(label.get("prompts") or [])]:
         text = str(text).strip().lower()
@@ -325,115 +311,82 @@ def _label_keys(label: dict) -> set[str]:
     return keys
 
 
-def _score_action(path: Path, labels: list[dict]) -> dict[str, float]:
-    """动作识别：复用 CLIP 图像向量，要求至少 2 帧命中以降低误报。"""
-    from . import vision
+def label_signatures(labels: list[dict]) -> dict[str, str]:
+    """标签签名：与规则引擎校验保持一致。
 
-    if not vision.status()["ready"]:
-        return {}
-    try:
-        import numpy as np
-        engine = vision.get_engine()
-        stat = path.stat()
-        cached = vision._image_cache_get(path, stat)
-        if cached is not None:
-            embeddings = np.frombuffer(cached, dtype=np.float32).reshape(
-                -1, vision.EMBED_DIM)
-        else:
-            from .dedup import media
-            duration = media.probe_duration(path)
-            samples = min(vision.MAX_FRAMES, max(1, int(duration)))
-            raw = media.extract_rgb_frames(
-                path, duration, samples, size=vision.VISION_SIZE, decode_mode="auto")
-            embeddings = engine.image_embeddings(raw, samples)
-            vision._image_cache_put(path, stat, embeddings.astype(np.float32).tobytes(),
-                                    duration, samples)
-        result: dict[str, float] = {}
-        for label in labels:
-            prompts = label.get("prompts") or [label.get("name", "")]
-            blob = vision._text_cache_get(label["id"], prompts)
-            if blob is not None:
-                vec = np.frombuffer(blob, dtype=np.float32).reshape(1, -1)
-            else:
-                vec = engine.text_embeddings([str(p) for p in prompts] or ["action"])
-                vec = np.mean(vec, axis=0, keepdims=True)
-                vision._text_cache_put(label["id"], prompts,
-                                       vec.astype(np.float32).tobytes())
-            sims = vision._cosine(embeddings, vec).reshape(-1)
-            threshold = float(label.get("threshold", 0.5))
-            hits = int(np.sum(sims >= threshold))
-            # 只有足够多的帧命中才认定为动作，分数取峰值便于规则复用
-            result[label["id"]] = float(np.max(sims)) if hits >= ACTION_MIN_FRAMES else 0.0
-        return result
-    except Exception:  # noqa: BLE001 - 检测失败不应阻断其它任务
-        return {}
-
-
-def score_video(path: Path, labels: list[dict], collect_boxes: bool = False,
-                min_score: float | None = None):
-    """对单视频跑多引擎检测，返回 {rule: {label_id: score}}。
-
-    collect_boxes=True 时返回 ``(scores, boxes)``，boxes 为按时间排序的
-    ``[{"t": 秒, "objects": [{name, label, score, box:[x1,y1,x2,y2]}]}]``，
-    坐标归一化到原视频画面，供预览叠加显示。各引擎独立容错，未就绪或
-    检测失败的引擎返回空字典，不影响其它引擎。
+    统一扫描的标签会被路由到不同引擎并重写 prompts，因此签名按
+    ``smart_labels.routed_signature`` 计算——存储与校验都用同一形态，
+    否则缓存永不命中。
     """
-    grouped: dict[str, list[dict]] = {}
+    from . import smart_labels
+
+    result = {}
     for label in labels:
-        rule = label.get("rule")
-        if rule in ("object", "face", "action", "vision"):
-            grouped.setdefault(rule, []).append(label)
-    if not grouped:
-        return ({}, []) if collect_boxes else {}
-    if min_score is None:
-        try:
-            from .config import get_preferences
-            min_score = float(get_preferences()["box_min_score"])
-        except Exception:  # noqa: BLE001
-            min_score = MIN_CONFIDENCE
-    st = status()["engines"]
-    result: dict[str, dict] = {}
-    box_frames: list[dict] = []
-    try:
-        from .dedup import media
-        duration = media.probe_duration(path)
-        samples = max(2, min(MAX_FRAMES, int(duration)))
-    except Exception:  # noqa: BLE001
-        return ({}, []) if collect_boxes else {}
-    if grouped.get("vision") and st["clip"]["ready"]:
-        from . import vision
-        result["vision"] = vision.score_video(path, grouped["vision"])
-    if grouped.get("action") and st["action"]["ready"]:
-        result["action"] = _score_action(path, grouped["action"])
-    if grouped.get("object") and st["object"]["ready"]:
-        try:
-            found, frames = _detect_frames(
-                path, "object", OBJECT_FILE, samples, collect_boxes=True,
-                min_score=min_score)
-            box_frames.extend(frames)
-            result["object"] = {
-                label["id"]: max([found.get(k, 0.0) for k in _label_keys(label)] or [0.0])
-                for label in grouped["object"]
-            }
-        except Exception:  # noqa: BLE001
-            result["object"] = {}
-    if grouped.get("face") and st["face"]["ready"]:
-        try:
-            found, frames = _detect_frames(
-                path, "face", FACE_FILE, samples, face_only=True,
-                collect_boxes=True, min_score=min_score)
-            box_frames.extend(frames)
-            face_score = found.get("face", 0.0)
-            result["face"] = {label["id"]: face_score for label in grouped["face"]}
-        except Exception:  # noqa: BLE001
-            result["face"] = {}
-    merged: dict[float, list[dict]] = {}
-    for frame in box_frames:
-        merged.setdefault(frame["t"], []).extend(frame["objects"])
-    boxes = [{"t": t, "objects": objs} for t, objs in sorted(merged.items())]
-    if collect_boxes:
-        return result, boxes
+        if label.get("rule") == "dinov2":
+            from . import dinov2
+            try:
+                result[label["id"]] = dinov2.label_signature(label)
+            except (ValueError, OSError, KeyError):
+                result[label["id"]] = "dinov2-invalid"
+            continue
+        if label.get("_original_rule"):
+            # 已是路由后的标签：直接按当前形态计算。
+            result[label["id"]] = smart_labels.score_signature(label)
+            continue
+        # 原始标签：按其归属引擎的路由形态计算，与存储时一致。
+        result[label["id"]] = smart_labels.routed_signature(label, label.get("rule", "vision"))
     return result
+
+
+def scan_signature(model_signature: str, labels: list[dict]) -> str:
+    return hashlib.sha256(json.dumps(["scoring-v2", model_signature, label_signatures(labels)],
+                                     sort_keys=True).encode()).hexdigest()
+
+
+def _action_score(scores) -> float:
+    # 次高分超过阈值才代表至少两帧支持；调整阈值时无需重新跑模型。
+    return float(sorted(scores, reverse=True)[ACTION_MIN_FRAMES - 1]) if len(scores) >= ACTION_MIN_FRAMES else 0.0
+
+
+def score_video(path: Path, grouped: dict[str, list[dict]]) -> tuple[dict, dict]:
+    """返回按引擎分开的结果和错误；共享同尺寸的抽帧数据。"""
+    from .dedup import media
+
+    try:
+        duration = media.probe_duration(path)
+    except Exception as exc:
+        LOGGER.warning("无法分析 %s：%s", path, exc)
+        return {}, {rule: str(exc)[:240] for rule in grouped}
+    results, errors = {}, {}
+
+    frames_rgb = None
+    geometry = None
+    for rule, labels in grouped.items():
+        try:
+            if rule == "dinov2":
+                from . import dinov2
+                values, matches = dinov2.score_video(path, labels)
+                results[rule] = {"scores": values, "boxes": [], "matches": matches}
+            elif rule in ("vision", "action"):
+                scores = vision.score_frames(path, labels, duration)
+                reduce_score = _action_score if rule == "action" else max
+                values = {key: float(reduce_score(samples)) for key, samples in scores.items()}
+                results[rule] = {"scores": values, "boxes": []}
+            else:
+                count = max(2, min(MAX_FRAMES, int(duration)))
+                if frames_rgb is None:
+                    width, height = media.probe_video_size(path)
+                    geometry = (width, height, media.contain_geometry(width, height, INPUT_SIZE))
+                    frames_rgb = media.extract_rgb_frames_contain(path, duration, count, size=INPUT_SIZE)
+                found, frames = _detect_frames(rule, duration, count, frames_rgb, geometry)
+                values = {label["id"]: max((found.get(key, 0.0) for key in _label_keys(label)), default=0.0)
+                          for label in labels}
+                results[rule] = {"scores": values, "boxes": frames}
+            results[rule]["labels"] = label_signatures(labels)
+        except Exception as exc:
+            LOGGER.warning("%s 在 %s 分析失败：%s", rule, path, exc)
+            errors[rule] = str(exc)[:240]
+    return results, errors
 
 
 def invalidate() -> None:

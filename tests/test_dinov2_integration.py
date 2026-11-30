@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app import dinov2, main, tag_store, vocabulary
+from app import detection_store, dinov2, main, tag_store, vocabulary
 from app.config import media_tools
 from app.dedup.media import run_tool
 from app.task_queue import TaskQueue
@@ -34,7 +34,8 @@ class RealModelTests(unittest.IsolatedAsyncioTestCase):
                   patch.object(dinov2, "get_root", return_value=root),
                   patch.object(main, "queue", queue),
                   patch.object(vocabulary, "VOCAB_FILE", vocab),
-                  patch.object(main, "DETECT_FILE", root / "detections.json"),
+                  patch.object(detection_store, "DB_FILE", root / "detections.sqlite3"),
+                  patch.object(detection_store, "LEGACY_FILE", root / "detections.json"),
                   patch.object(tag_store, "TAGS_FILE", root / "tags.json"),
                   patch.object(dinov2, "CACHE_FILE", root / "vectors.sqlite3")):
                 await main.add_vocabulary(main.VocabAddReq(

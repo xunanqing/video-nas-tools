@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from threading import RLock
 
-from .config import DATA_DIR
+from .config import DATA_DIR, get_root, write_json_atomic
 
 VOCAB_FILE = DATA_DIR / ".workbuddy" / "vocabulary.json"
 _lock = RLock()
@@ -96,11 +96,16 @@ def _seed() -> dict:
                        ["a person running", "奔跑"], 0.25, True),
     ]
     labels.extend(_stage4_labels())
-    return {"version": 4, "updated_at": time.time(),
+    labels.append(_person_detector_label())
+    return {"version": 6, "updated_at": time.time(),
             "labels": {label["id"]: label for label in labels}}
 
 
 _SEED_VISION_IDS = ("person", "indoor", "outdoor", "beach", "car", "running")
+
+
+def _person_detector_label() -> dict:
+    return _default_entry("obj_person", "有人（检测）", "person", "object", ["person"], 0.5, True)
 
 
 def _stage4_labels() -> list[dict]:
@@ -156,6 +161,23 @@ def _migrate(data: dict) -> bool:
             data["labels"].setdefault(entry["id"], entry)
         version = 4
         changed = True
+    if version < 5:
+        root = get_root().resolve()
+        for entry in data["labels"].values():
+            votes = entry.setdefault("feedback_votes", {})
+            for field, accepted in (("positive_samples", True), ("negative_samples", False)):
+                for sample in entry.get(field, []):
+                    if sample.get("path"):
+                        media_id = str(root / sample["path"])
+                        sample["media_id"] = media_id
+                        votes[media_id] = accepted
+        version = 5
+        changed = True
+    if version < 6:
+        entry = _person_detector_label()
+        data["labels"].setdefault(entry["id"], entry)
+        version = 6
+        changed = True
     if changed:
         data["version"] = version
     return changed
@@ -179,15 +201,17 @@ def _load() -> dict:
 def _save(data: dict) -> None:
     with _lock:
         data["updated_at"] = time.time()
-        VOCAB_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temp = VOCAB_FILE.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        temp.replace(VOCAB_FILE)
+        write_json_atomic(VOCAB_FILE, data)
+
+
+def migrate_legacy() -> None:
+    _load()
 
 
 def list_labels(category: str | None = None, enabled_only: bool = False) -> list:
     data = _load()
-    labels = list(data["labels"].values())
+    labels = [{key: value for key, value in entry.items() if key != "feedback_votes"}
+              for entry in data["labels"].values()]
     if category:
         labels = [l for l in labels if l.get("category") == category]
     if enabled_only:
@@ -212,6 +236,8 @@ def add(label_id: str, name: str, category: str, rule: str,
         raise ValueError(f"无效分类: {category}")
     if rule not in RULES:
         raise ValueError(f"无效规则: {rule}")
+    if not 0 <= threshold <= 1:
+        raise ValueError("threshold 必须在 0 到 1 之间")
     data = _load()
     if label_id in data["labels"]:
         raise ValueError(f"标签 id 已存在: {label_id}")
@@ -232,6 +258,7 @@ def update(label_id: str, changes: dict) -> dict:
     entry = data["labels"].get(label_id)
     if entry is None:
         raise ValueError(f"标签不存在: {label_id}")
+    previous = (entry.get("rule"), entry.get("prompts"))
     if "name" in changes:
         name = str(changes["name"]).strip()
         if not name:
@@ -263,6 +290,10 @@ def update(label_id: str, changes: dict) -> dict:
         entry["references"] = changes["references"]
     if entry["rule"] == "dinov2" and entry["category"] not in ("scene", "object", "property"):
         raise ValueError("素材相似标签请选择场景、物体或属性分类")
+    if previous != (entry.get("rule"), entry.get("prompts")):
+        entry["positive_samples"] = []
+        entry["negative_samples"] = []
+        entry.pop("feedback_votes", None)
     entry["updated_at"] = time.time()
     _save(data)
     return entry
@@ -289,18 +320,21 @@ def _is_score_rule(entry: dict) -> bool:
     return entry.get("rule") in SCORE_RULES
 
 
-def _add_sample(entry: dict, accepted: bool, score: float | None, path: str | None) -> None:
+def _add_sample(entry: dict, accepted: bool, score: float | None, path: str | None,
+                media_id: str | None) -> None:
     """沉淀一条反馈样本；同一文件正负互斥，新反馈覆盖旧记录。"""
-    if score is None or not path:
+    if not media_id or not path:
         return
     positive = entry.setdefault("positive_samples", [])
     negative = entry.setdefault("negative_samples", [])
     # 先清掉同一文件在另一类里的旧样本
     other = negative if accepted else positive
-    other[:] = [s for s in other if s.get("path") != path]
+    other[:] = [s for s in other if s.get("media_id") != media_id]
+    if score is None:
+        return
     target = positive if accepted else negative
-    sample = {"path": path, "score": round(float(score), 4), "ts": time.time()}
-    existing = next((s for s in target if s.get("path") == path), None)
+    sample = {"path": path, "media_id": media_id, "score": round(float(score), 4), "ts": time.time()}
+    existing = next((s for s in target if s.get("media_id") == media_id), None)
     if existing:
         existing.update(sample)
     else:
@@ -370,32 +404,51 @@ def calibrate(label_id: str, apply: bool = True) -> dict | None:
 
 
 def feedback(label_id: str, accepted: bool, score: float | None = None,
-             path: str | None = None) -> dict | None:
+             path: str | None = None, media_id: str | None = None) -> dict | None:
     """采纳/纠正反馈：记数、沉淀样本，并在样本足够时自动校准阈值。"""
     data = _load()
     entry = data["labels"].get(label_id)
     if entry is None:
         return None
+    if media_id:
+        votes = entry.setdefault("feedback_votes", {})
+        if votes.get(media_id) is accepted:
+            return entry
+        votes[media_id] = accepted
     if accepted:
         entry["accepted"] = int(entry.get("accepted", 0)) + 1
     else:
         entry["rejected"] = int(entry.get("rejected", 0)) + 1
-    _add_sample(entry, accepted, score, path)
+    _add_sample(entry, accepted, score, path, media_id)
     calibration = _calibrate_entry(entry)
     ready = calibration["positive_count"] >= MIN_SAMPLES and \
         calibration["negative_count"] >= MIN_SAMPLES
     if ready and calibration["suggested"] != calibration["current"]:
         # 样本足够：按分布自动校准
         entry["threshold"] = calibration["suggested"]
-    elif _is_score_rule(entry):
-        # 样本不足：保留小幅微调，保证即时反馈手感
-        step = 0.01
-        value = float(entry.get("threshold", 0.5))
-        value = max(0.05, min(0.95, value + (-step if accepted else step)))
-        entry["threshold"] = round(value, 3)
     entry["updated_at"] = time.time()
     _save(data)
     return entry
+
+
+def rename_media(old: Path, new: Path, relative: str) -> None:
+    data = _load()
+    unchanged = True
+    for entry in data["labels"].values():
+        votes = entry.get("feedback_votes", {})
+        if str(old) in votes:
+            votes[str(new)] = votes.pop(str(old))
+            unchanged = False
+        for field in ("positive_samples", "negative_samples"):
+            samples = entry.get(field, [])
+            if any(sample.get("media_id") == str(old) for sample in samples):
+                samples[:] = [sample for sample in samples if sample.get("media_id") != str(new)]
+                for sample in samples:
+                    if sample.get("media_id") == str(old):
+                        sample.update(media_id=str(new), path=relative)
+                unchanged = False
+    if not unchanged:
+        _save(data)
 
 
 def samples(label_id: str) -> dict | None:
@@ -419,6 +472,7 @@ def reset_feedback(label_id: str, clear_samples: bool = True) -> dict | None:
     if clear_samples:
         entry["positive_samples"] = []
         entry["negative_samples"] = []
+        entry.pop("feedback_votes", None)
     entry["updated_at"] = time.time()
     _save(data)
     return entry

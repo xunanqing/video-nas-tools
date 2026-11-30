@@ -20,13 +20,14 @@ class BoxTests(unittest.TestCase):
         face = np.zeros((1, 5, 100), dtype=np.float32)
         face[0, :, 0] = [320, 320, 128, 128, .9]
         face[0, :, 1] = [321, 321, 128, 128, .8]
-        result = detectors._decode_detections(face, face_only=True)
+        scores, result = detectors._decode_detections(face, face_only=True)
         self.assertEqual(len(result), 1)
         np.testing.assert_allclose(result[0]["box"], [.5, .5, .2, .2])
         coco = np.zeros((1, 84, 100), dtype=np.float32)
         coco[0, :4, 0] = [.5, .5, .2, .2]
         coco[0, 4, 0] = .9
-        np.testing.assert_allclose(detectors._decode_detections(coco)[0]["box"], [.5, .5, .2, .2])
+        _, coco_boxes = detectors._decode_detections(coco)
+        np.testing.assert_allclose(coco_boxes[0]["box"], [.5, .5, .2, .2])
 
     def test_legacy_preview_filters_broken_face_and_duplicate_object_boxes(self):
         items = [{"name": "car", "score": .9, "box": [0, 0, .5, .5]},

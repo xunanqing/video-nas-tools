@@ -36,7 +36,7 @@ let state = {root: 'root-a', directoryFiles: Array(60), files: [], selectedFile:
 let scanItems = [], scanMeta = {page:1, pages:1, total:0, page_size:20};
 let dismissedSuggestions = new Set(), scanResultsRoot = null;
 let recognitionRunning = false, tagMutationBusy = false;
-let pendingRecognitionPage = null, smartTagActive = false;
+let pendingRecognitionPage = null, smartTagActive = false, tagPreview = null;
 let vocabEditingId = null, vocabReferences = [], vocabLabels = [];
 const AI_TASKS = [], SRC_MARKS = {vision:['视','视觉']};
 `, context);
