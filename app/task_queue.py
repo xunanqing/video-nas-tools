@@ -17,6 +17,12 @@ class TaskStatus(str, Enum):
 
 
 @dataclass
+class TaskResult:
+    data: dict
+    error: str = ""
+
+
+@dataclass
 class Task:
     id: str
     kind: str                      # cut / rotate
@@ -28,6 +34,7 @@ class Task:
     status: str = TaskStatus.QUEUED
     progress: float = 0.0
     error: str = ""
+    result: dict | None = None
     created_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
 
@@ -80,12 +87,15 @@ class TaskQueue:
                 self._running += 1
             task.status = TaskStatus.RUNNING
             try:
-                await job(self._set_progress(task))
+                result = await job(self._set_progress(task))
             finally:
                 async with self._slots:
                     self._running -= 1
                     self._slots.notify_all()
-            task.status = TaskStatus.DONE
+            if isinstance(result, TaskResult):
+                task.result = result.data
+                task.error = result.error
+            task.status = TaskStatus.FAILED if task.error else TaskStatus.DONE
             task.progress = 1.0
         except asyncio.CancelledError:
             task.status = TaskStatus.FAILED

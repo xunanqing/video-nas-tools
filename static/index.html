@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Video NAS Tools</title>
-<link rel="stylesheet" href="/static/style.css?v=20261130m">
+<link rel="stylesheet" href="/static/style.css?v=20261130o">
 </head>
 <body>
 <header>
@@ -207,17 +207,17 @@
       <ol id="dedupResults" class="dedup-results"></ol>
     </section>
     <section id="smartTagPanel" class="smart-tag-panel" aria-labelledby="smartTagTitle" hidden>
-      <div class="dedup-heading">
-        <h2 id="smartTagTitle">智能标签</h2>
-        <button id="smartTagCloseBtn" class="btn sm" type="button">返回文件列表</button>
-      </div>
-      <div class="tag-engine-note">
-        <span id="tagEngineStatus">智能识别 = 元数据 / 检测 + 多引擎 AI 识别（两项任务）</span>
-        <span id="tagVisionStatus" class="tag-engine-todo">视觉引擎检测中…</span>
+      <div class="tag-page-head">
+        <div>
+          <h2 id="smartTagTitle">智能标签</h2>
+          <p id="scanDirName" class="tag-directory">当前目录</p>
+        </div>
+        <div class="tag-head-actions">
+          <button id="smartToLibraryBtn" class="btn sm" type="button">管理标签库</button>
+          <button id="smartTagCloseBtn" class="btn ghost sm" type="button">返回文件列表</button>
+        </div>
       </div>
       <div class="tag-scan-block">
-        <div class="tag-block-head">智能识别 <span id="scanDirName" class="tag-file-name"></span></div>
-        <p class="tag-block-desc">对<strong>当前目录下所有视频</strong>一次运行两项任务：① 元数据 / 检测规则；② AI 多引擎识别（CLIP 视觉 / 物体 / 人脸 / 动作）。<strong>结果统一汇总到下方列表</strong>，无需逐个预览。建议上的「视 / 物 / 面 / 动」小标表示来源；点击建议即写入对应视频，反馈样本会用于自动校准阈值。<strong class="cur-legend">高亮行</strong>为当前预览视频。</p>
         <div class="tag-scan-controls">
           <label class="tag-page-label" for="scanPageSelect">页码</label>
           <select id="scanPageSelect" title="选择页码，逐页识别">
@@ -235,22 +235,37 @@
               <button type="button" data-page-size="100">100 个</button>
             </span>
           </span>
-          <button id="smartScanBtn" class="btn primary sm" type="button" title="一次运行元数据/检测扫描与 CLIP 视觉识别">🚀 智能识别</button>
+          <button id="smartScanBtn" class="btn primary sm" type="button" title="识别本页并复用已保存的分析结果">开始识别</button>
+          <button id="smartForceBtn" class="btn sm" type="button">重新识别本页</button>
           <button id="scanClearBtn" class="btn ghost sm" type="button" disabled>清空结果</button>
         </div>
+        <details class="tag-engine-details">
+          <summary id="tagVisionStatus">正在检查识别引擎…</summary>
+          <ul id="tagEngineDetails"></ul>
+        </details>
         <div id="scanTaskProgress" class="scan-task-progress" hidden>
           <div id="scanTaskMeta" class="scan-task state-idle">
             <span class="task-dot"></span>
-            <span class="task-name">任务 1 · 元数据 / 检测扫描</span>
+            <span class="task-name">规则扫描</span>
             <span class="task-state">待运行</span>
           </div>
           <div id="scanTaskVision" class="scan-task state-idle">
             <span class="task-dot"></span>
-            <span class="task-name">任务 2 · AI 多引擎识别（视觉 / 物体 / 人脸 / 动作）</span>
+            <span class="task-name">AI 识别</span>
             <span class="task-state">待运行</span>
+            <progress id="scanAiProgress" aria-label="AI 识别进度" max="1" hidden></progress>
           </div>
         </div>
         <p id="scanStatus" class="scan-status" role="status">尚未识别</p>
+        <div id="scanFilters" class="tag-result-filters" hidden>
+          <input id="scanSearch" type="search" aria-label="搜索识别结果" placeholder="搜索文件名或标签">
+          <select id="scanResultFilter" aria-label="筛选识别结果">
+            <option value="">全部视频</option>
+            <option value="pending">有待采纳建议</option>
+            <option value="tagged">已有标签</option>
+          </select>
+          <span id="scanResultCount" class="tag-count" role="status"></span>
+        </div>
         <div id="scanResults" class="scan-results"></div>
         <div id="scanPager" class="scan-pager" hidden>
           <button id="scanPrevBtn" class="btn ghost sm" type="button">上一页</button>
@@ -258,22 +273,22 @@
           <button id="scanNextBtn" class="btn ghost sm" type="button">下一页</button>
         </div>
       </div>
-      <p class="tag-hint">标签体系与管理在左侧「📚 标签库」中维护。</p>
     </section>
     <section id="tagLibPanel" class="smart-tag-panel" aria-labelledby="tagLibTitle" hidden>
-      <div class="dedup-heading">
-        <h2 id="tagLibTitle">标签库</h2>
-        <button id="tagLibCloseBtn" class="btn sm" type="button">返回文件列表</button>
-      </div>
-      <div class="tag-engine-note">
-        <span>标签体系（本体库）· 全局共用</span>
-        <span class="tag-engine-todo">修改识别规则后，智能标签重新扫描即生效</span>
+      <div class="tag-page-head">
+        <div>
+          <h2 id="tagLibTitle">标签库</h2>
+          <p id="tagVocabCount" class="tag-directory" role="status"></p>
+        </div>
+        <div class="tag-head-actions">
+          <button id="libraryToSmartBtn" class="btn sm" type="button">打开智能标签</button>
+          <button id="tagLibCloseBtn" class="btn ghost sm" type="button">返回文件列表</button>
+        </div>
       </div>
       <div class="tag-vocab-block">
-        <div class="tag-block-head">标签体系 <span id="tagVocabCount" class="tag-count"></span></div>
-        <p class="tag-block-desc">定义「有哪些标签、怎么识别」，<strong>全局共用，不属于任何单个视频</strong>；每条「关联 N」可展开查看打过该标签的文件。数据存于 <code>.workbuddy/vocabulary.json</code>。</p>
         <div class="tag-vocab-controls">
-          <select id="vocabCategory" title="按分类筛选">
+          <input id="vocabSearch" type="search" aria-label="搜索标签库" placeholder="搜索标签、ID 或提示词">
+          <select id="vocabCategory" aria-label="标签分类">
             <option value="">全部分类</option>
             <option value="property">属性</option>
             <option value="object">物体</option>
@@ -281,7 +296,12 @@
             <option value="scene">场景</option>
             <option value="action">动作</option>
           </select>
-          <button id="vocabAddBtn" class="btn ghost sm" type="button">＋ 新建标签</button>
+          <select id="vocabStatusFilter" aria-label="标签启用状态">
+            <option value="">全部状态</option>
+            <option value="enabled">已启用</option>
+            <option value="disabled">已停用</option>
+          </select>
+          <button id="vocabAddBtn" class="btn primary sm" type="button">＋ 新建标签</button>
           <button id="vocabRefreshBtn" class="btn ghost sm" type="button" title="重新加载本体库">↻ 刷新</button>
         </div>
         <div id="vocabList" class="vocab-list"></div>
@@ -480,6 +500,6 @@
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/static/app.js?v=20261130m"></script>
+<script src="/static/app.js?v=20261130o"></script>
 </body>
 </html>

@@ -57,16 +57,25 @@ def sample_times(duration: float, samples: int) -> list[float]:
 
 
 def probe_video_size(path: Path) -> tuple[int, int]:
-    """读取视频原始宽高，用于把 letterbox 检测框还原到原画面坐标。"""
+    """读取 FFmpeg 自动旋转后的画面宽高，用于还原 letterbox 检测框。"""
     output = run_tool(media_tools()[1], [
         "-protocol_whitelist", "file", "-select_streams", "V:0",
-        "-show_entries", "stream=width,height", "-of", "json", str(path),
+        "-show_entries", "stream=width,height:stream_side_data=rotation:stream_tags=rotate",
+        "-of", "json", str(path),
     ])
     info = json.loads(output)
     if not info.get("streams"):
         raise MediaError("没有可用的视频流")
     stream = info["streams"][0]
-    return int(stream["width"]), int(stream["height"])
+    width, height = int(stream["width"]), int(stream["height"])
+    rotation = next((item["rotation"] for item in stream.get("side_data_list", [])
+                     if "rotation" in item), stream.get("tags", {}).get("rotate", 0))
+    try:
+        if float(rotation) % 180 == 90:
+            return height, width
+    except (TypeError, ValueError):
+        pass
+    return width, height
 
 
 def contain_geometry(width: int, height: int, size: int) -> dict[str, float]:

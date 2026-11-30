@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .config import DATA_DIR
@@ -39,35 +41,51 @@ CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 
 _engine = None
+_engine_failure = None
 _engine_lock = threading.Lock()
 _db_init_lock = threading.Lock()
 
 
 # ---------- 状态 ----------
 
+def model_signature(version: str, paths: list[Path]) -> str:
+    parts = []
+    for path in paths:
+        st = path.stat()
+        parts.append((str(path.resolve()), st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return version + ":" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _signature() -> str:
+    return model_signature(MODEL_VERSION, [MODEL_DIR / name for name in (VISION_FILE, TEXT_FILE, TOKENIZER_FILE)])
+
+
 def status() -> dict:
-    """依赖/模型就绪状态，供前端与 API 展示。"""
     missing_packages = []
     for name in ("onnxruntime", "numpy", "tokenizers"):
         try:
             __import__(name)
-        except ImportError:
+        except (ImportError, OSError):
             missing_packages.append(name)
-    missing_files = [
-        name for name in (VISION_FILE, TEXT_FILE, TOKENIZER_FILE)
-        if not (MODEL_DIR / name).is_file()
-    ]
-    ready = not missing_packages and not missing_files
-    if ready:
-        reason = "CLIP 视觉引擎就绪"
-    elif missing_packages:
+    missing_files = [name for name in (VISION_FILE, TEXT_FILE, TOKENIZER_FILE)
+                     if not (MODEL_DIR / name).is_file()]
+    engine = None
+    if missing_packages:
         reason = "缺少可选依赖：" + "、".join(missing_packages)
-    else:
+    elif missing_files:
         reason = "缺少模型文件：" + "、".join(missing_files)
+    else:
+        try:
+            engine = get_engine()
+            reason = "CLIP 视觉引擎就绪"
+        except Exception as exc:
+            reason = f"CLIP 模型加载失败：{exc}"[:260]
     return {
-        "ready": ready,
+        "ready": engine is not None,
         "reason": reason,
         "version": MODEL_VERSION,
+        "signature": engine.signature if engine else None,
+        "providers": engine.vision_sess.get_providers() if engine else [],
         "model_source": MODEL_SOURCE,
         "model_dir": str(MODEL_DIR),
         "missing_packages": missing_packages,
@@ -79,63 +97,65 @@ def status() -> dict:
 
 # ---------- SQLite 缓存 ----------
 
-def _connect() -> sqlite3.Connection:
+@contextmanager
+def _connect():
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_FILE), timeout=10)
-    with _db_init_lock:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS vision_features (
-                path TEXT NOT NULL,
-                model_version TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                duration REAL,
-                frames INTEGER NOT NULL,
-                data BLOB NOT NULL,
-                PRIMARY KEY (path, model_version)
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS vision_text (
-                label_id TEXT NOT NULL,
-                prompt_hash TEXT NOT NULL,
-                data BLOB NOT NULL,
-                PRIMARY KEY (label_id, prompt_hash)
-            )
-        """)
-    return conn
+    with closing(sqlite3.connect(DB_FILE, timeout=10)) as conn, conn:
+        with _db_init_lock:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS vision_features_v2 (
+                    path TEXT NOT NULL,
+                    model_version TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    ctime_ns INTEGER NOT NULL,
+                    duration REAL,
+                    frames INTEGER NOT NULL,
+                    data BLOB NOT NULL,
+                    PRIMARY KEY (path, model_version)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS vision_text (
+                    label_id TEXT NOT NULL,
+                    prompt_hash TEXT NOT NULL,
+                    data BLOB NOT NULL,
+                    PRIMARY KEY (label_id, prompt_hash)
+                )
+            """)
+        yield conn
 
 
-def _image_cache_get(path: Path, stat) -> bytes | None:
+def _image_cache_get(path: Path, stat, signature: str) -> bytes | None:
     try:
         with _connect() as conn:
             row = conn.execute("""
-                SELECT data FROM vision_features
-                WHERE path=? AND model_version=? AND size=? AND mtime_ns=?
-            """, (str(path), MODEL_VERSION, stat.st_size, stat.st_mtime_ns)).fetchone()
+                SELECT data FROM vision_features_v2
+                WHERE path=? AND model_version=? AND size=? AND mtime_ns=? AND ctime_ns=?
+            """, (str(path), signature, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)).fetchone()
         return row[0] if row else None
     except sqlite3.Error:
         return None
 
 
-def _image_cache_put(path: Path, stat, data: bytes, duration: float, frames: int) -> None:
+def _image_cache_put(path: Path, stat, signature: str, data: bytes, duration: float, frames: int) -> None:
     try:
         with _connect() as conn:
             conn.execute("""
-                INSERT INTO vision_features
-                    (path, model_version, size, mtime_ns, duration, frames, data)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO vision_features_v2
+                    (path, model_version, size, mtime_ns, ctime_ns, duration, frames, data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (path, model_version) DO UPDATE SET
                     size=excluded.size, mtime_ns=excluded.mtime_ns,
-                    duration=excluded.duration, frames=excluded.frames, data=excluded.data
-            """, (str(path), MODEL_VERSION, stat.st_size, stat.st_mtime_ns,
+                    ctime_ns=excluded.ctime_ns, duration=excluded.duration, frames=excluded.frames, data=excluded.data
+            """, (str(path), signature, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
                   duration, frames, data))
     except sqlite3.Error:
         pass
 
 
-def _text_cache_get(label_id: str, prompts: list[str]):
-    digest = hashlib.sha1("\n".join(str(p) for p in prompts).encode("utf-8")).hexdigest()
+def _text_cache_get(label_id: str, prompts: list[str], signature: str):
+    digest = hashlib.sha256(json.dumps([signature, prompts]).encode()).hexdigest()
     try:
         with _connect() as conn:
             row = conn.execute("""
@@ -146,8 +166,8 @@ def _text_cache_get(label_id: str, prompts: list[str]):
         return None
 
 
-def _text_cache_put(label_id: str, prompts: list[str], data: bytes) -> None:
-    digest = hashlib.sha1("\n".join(str(p) for p in prompts).encode("utf-8")).hexdigest()
+def _text_cache_put(label_id: str, prompts: list[str], signature: str, data: bytes) -> None:
+    digest = hashlib.sha256(json.dumps([signature, prompts]).encode()).hexdigest()
     try:
         with _connect() as conn:
             conn.execute("""
@@ -163,9 +183,9 @@ def invalidate(path: Path | None = None) -> None:
     try:
         with _connect() as conn:
             if path is None:
-                conn.execute("DELETE FROM vision_features")
+                conn.execute("DELETE FROM vision_features_v2")
             else:
-                conn.execute("DELETE FROM vision_features WHERE path=?", (str(path),))
+                conn.execute("DELETE FROM vision_features_v2 WHERE path=?", (str(path),))
     except sqlite3.Error:
         pass
 
@@ -173,11 +193,12 @@ def invalidate(path: Path | None = None) -> None:
 # ---------- 引擎 ----------
 
 class _Engine:
-    def __init__(self):
+    def __init__(self, signature: str):
         import numpy as np
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
+        self.signature = signature
         self.np = np
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 2
@@ -198,6 +219,12 @@ class _Engine:
         self.text_output = self.text_sess.get_outputs()[0].name
         self.mean = np.array(CLIP_MEAN, dtype=np.float32).reshape(1, 1, 1, 3)
         self.std = np.array(CLIP_STD, dtype=np.float32).reshape(1, 1, 1, 3)
+        if (self.vision_sess.get_inputs()[0].type != "tensor(float)"
+                or self.vision_sess.get_outputs()[0].shape[-1] != EMBED_DIM
+                or self.text_sess.get_outputs()[0].shape[-1] != EMBED_DIM):
+            raise ValueError("CLIP 模型必须支持 RGB 输入与 512 维图像、文本向量")
+        self.image_embeddings(bytes(VISION_SIZE * VISION_SIZE * 3), 1)
+        self.text_embeddings(["a photo"])
 
     def image_embeddings(self, raw: bytes, count: int, size: int = VISION_SIZE):
         np = self.np
@@ -216,8 +243,10 @@ class _Engine:
         pad_id = self.tokenizer.token_to_id("<|endoftext|>")
         if pad_id is None:
             pad_id = self.tokenizer.token_to_id("</w>") or 49407
-        seqs = [list(e.ids)[:MAX_TOKENS] for e in encoded]
-        length = max(len(s) for s in seqs) if seqs else 1
+        input_width = self.text_sess.get_inputs()[0].shape[-1]
+        limit = min(input_width, MAX_TOKENS) if isinstance(input_width, int) else MAX_TOKENS
+        seqs = [e.ids if len(e.ids) <= limit else [*e.ids[:limit - 1], pad_id] for e in encoded]
+        length = input_width if isinstance(input_width, int) else max(map(len, seqs))
         ids = np.asarray(
             [s + [pad_id] * (length - len(s)) for s in seqs], dtype=np.int64)
         mask = np.asarray(
@@ -236,63 +265,63 @@ class _Engine:
 
 
 def get_engine() -> _Engine:
-    global _engine
-    if _engine is None:
-        with _engine_lock:
-            if _engine is None:
-                _engine = _Engine()
-    return _engine
+    global _engine, _engine_failure
+    with _engine_lock:
+        signature = _signature()
+        if _engine is not None and _engine.signature == signature:
+            return _engine
+        if _engine_failure and _engine_failure[0] == signature:
+            raise RuntimeError(_engine_failure[1])
+        try:
+            _engine = _Engine(signature)
+        except Exception as exc:
+            _engine_failure = (signature, str(exc))
+            raise
+        _engine_failure = None
+        return _engine
 
-
-# ---------- 打分 ----------
 
 def _cosine(a, b):
-    np = _engine_np()
+    import numpy as np
+
     a = a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-9)
     b = b / np.maximum(np.linalg.norm(b, axis=-1, keepdims=True), 1e-9)
     return a @ b.T
 
 
-def _engine_np():
-    import numpy as np
-    return np
+def score_frames(path: Path, labels: list[dict], duration: float | None = None) -> dict:
+    """对每个标签保留各采样帧的分数，阈值在建议层应用。"""
+    if not labels:
+        return {}
+    engine = get_engine()
+    np = engine.np
+    stat = path.stat()
+    cached = _image_cache_get(path, stat, engine.signature)
+    if cached is not None:
+        embeddings = np.frombuffer(cached, dtype=np.float32).reshape(-1, EMBED_DIM)
+    else:
+        from .dedup import media
+        duration = duration if duration is not None else media.probe_duration(path)
+        samples = min(MAX_FRAMES, max(2, int(duration)))
+        raw = media.extract_rgb_frames(path, duration, samples, size=VISION_SIZE)
+        embeddings = engine.image_embeddings(raw, samples)
+        _image_cache_put(path, stat, engine.signature, embeddings.astype(np.float32).tobytes(),
+                         duration, samples)
+    result = {}
+    for label in labels:
+        prompts = label.get("prompts") or [label["name"]]
+        blob = _text_cache_get(label["id"], prompts, engine.signature)
+        if blob is None:
+            vec = np.mean(engine.text_embeddings(prompts), axis=0, keepdims=True)
+            _text_cache_put(label["id"], prompts, engine.signature, vec.astype(np.float32).tobytes())
+        else:
+            vec = np.frombuffer(blob, dtype=np.float32).reshape(1, -1)
+        sims = _cosine(embeddings, vec).reshape(-1)
+        if not np.isfinite(sims).all():
+            raise ValueError("CLIP 返回无效分数")
+        result[label["id"]] = sims
+    return result
 
 
 def score_video(path: Path, labels: list[dict]) -> dict[str, float]:
-    """对单个视频跑视觉打分，返回 {label_id: cosine 分数}。依赖未就绪时返回 {}。"""
-    if not labels or not status()["ready"]:
-        return {}
-    try:
-        engine = get_engine()
-        np = engine.np
-        stat = path.stat()
-        cached = _image_cache_get(path, stat)
-        if cached is not None:
-            embeddings = np.frombuffer(cached, dtype=np.float32).reshape(-1, EMBED_DIM)
-        else:
-            from .dedup import media
-            duration = media.probe_duration(path)
-            samples = min(MAX_FRAMES, max(1, int(duration)))
-            raw = media.extract_rgb_frames(
-                path, duration, samples, size=VISION_SIZE, decode_mode="auto")
-            embeddings = engine.image_embeddings(raw, samples)
-            _image_cache_put(path, stat, embeddings.astype(np.float32).tobytes(),
-                             duration, samples)
-        result: dict[str, float] = {}
-        text_cache: dict[str, object] = {}
-        for label in labels:
-            prompts = label.get("prompts") or [label.get("name", "")]
-            blob = _text_cache_get(label["id"], prompts)
-            if blob is not None:
-                vec = engine.np.frombuffer(blob, dtype=engine.np.float32).reshape(1, -1)
-            else:
-                vec = engine.text_embeddings([str(p) for p in prompts] or ["object"])
-                # 多条提示词取均值，提高召回稳定性
-                vec = engine.np.mean(vec, axis=0, keepdims=True)
-                _text_cache_put(label["id"], prompts, vec.astype(engine.np.float32).tobytes())
-            text_cache[label["id"]] = vec
-            sims = _cosine(embeddings, vec)
-            result[label["id"]] = float(engine.np.max(sims))
-        return result
-    except Exception:  # noqa: BLE001 - 视觉识别失败不应阻断规则标签
-        return {}
+    return {label_id: float(frames.max()) for label_id, frames in score_frames(path, labels).items()}
