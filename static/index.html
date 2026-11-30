@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Video NAS Tools</title>
-<link rel="stylesheet" href="/static/style.css?v=20261130m">
+<link rel="stylesheet" href="/static/style.css?v=20261130ac">
 </head>
 <body>
 <header>
@@ -76,18 +76,18 @@
     <fieldset>
       <legend>智能识别默认参数</legend>
       <div class="config-grid">
-        <label>每页数量（两项任务共用）
+        <label>每页数量（五项任务共用）
           <input id="configSmartPageSize" type="number" min="1" max="200" step="1" required>
         </label>
       </div>
-      <label class="config-check"><input id="configAiEnabled" type="checkbox"> 打开智能标签时默认执行任务 2（AI 多引擎识别）</label>
+      <label class="config-check"><input id="configAiEnabled" type="checkbox"> 点击智能识别时执行任务 2～5（AI 引擎）</label>
       <div class="config-grid">
         <label>检测框最低置信度（%）
           <input id="configBoxMinScore" type="number" min="5" max="95" step="1" required>
         </label>
       </div>
       <label class="config-check"><input id="configPreviewBoxes" type="checkbox"> 预览时默认显示 YOLO 检测框</label>
-      <p class="config-hint">任务 1 为元数据 / 检测规则扫描；任务 2 为 CLIP / 物体 / 人脸 / 动作多引擎识别。两项任务必须处理同一批视频才能把建议合并进同一列表，故共用每页数量，打开智能标签时按此初始化「每页」框。</p>
+      <p class="config-hint">任务 1 为元数据 / 检测规则扫描；任务 2～5 分别为 CLIP / 物体 / 人脸存在 / 动作。五项任务必须处理同一批视频才能把建议合并进同一列表，故共用每页数量，打开智能标签时按此初始化「每页」框。</p>
     </fieldset>
     <fieldset>
       <legend>显示的文件扩展名</legend>
@@ -106,7 +106,7 @@
   <form id="vocabForm">
     <h2 id="vocabDialogTitle">新建标签</h2>
     <div class="vocab-form-grid">
-      <label>标识 ID <input id="vocabId" type="text" spellcheck="false" placeholder="如 beach" required></label>
+      <input id="vocabId" type="hidden">
       <label>名称 <input id="vocabName" type="text" placeholder="如 海边" required></label>
       <label>分类
         <select id="vocabCat">
@@ -120,6 +120,7 @@
       <label>识别规则
         <select id="vocabRule">
           <option value="vision">CLIP 视觉识别</option>
+          <option value="semantic">统一扫描（非属性标签）</option>
           <option value="object">物体检测（YOLO）</option>
           <option value="face">人脸检测（默认关闭）</option>
           <option value="action">动作识别（多帧）</option>
@@ -134,11 +135,12 @@
           <option value="detection">检测结果</option>
         </select>
       </label>
-      <label class="vocab-form-wide">提示词 / 关键词（每行一个）
+      <label class="vocab-form-wide">描述 / 关键词（选填，每行一个）
         <textarea id="vocabPrompts" rows="3" placeholder="a photo of a beach&#10;海边"></textarea>
       </label>
       <label>阈值 <input id="vocabThreshold" type="number" min="0" max="1" step="0.01" value="0.5"></label>
       <label class="vocab-check"><input id="vocabEnabled" type="checkbox" checked> 启用</label>
+      <p class="vocab-form-wide hint">已启用的非属性标签统一参与扫描，无需参考图片。按名称匹配文件名，物体 / 场景 / 动作按名称或描述识别画面；人物姓名按文件名匹配；AAA 等无语义代号若无内容描述，画面识别无法确定其含义。</p>
     </div>
     <p id="vocabError" role="alert"></p>
     <div class="file-config-actions">
@@ -199,11 +201,16 @@
         <button id="dedupScanBtn" class="btn primary" type="submit">开始扫描</button>
       </form>
       <p id="dedupStatus" role="status"></p>
+      <div id="dedupProgress" class="dedup-progress" hidden>
+        <div id="dedupProgressText" role="status"></div>
+        <progress id="dedupProgressBar" max="1" aria-label="当前查重阶段进度"></progress>
+        <div id="dedupProgressFile" class="dedup-progress-file"></div>
+      </div>
+      <p id="dedupFeedback" role="alert"></p>
       <div id="dedupActions" class="dedup-actions" hidden>
         <span id="dedupSelection" role="status"></span>
         <button id="dedupTrashBtn" class="btn danger sm" type="button" disabled>移入回收站</button>
       </div>
-      <p id="dedupFeedback" role="status"></p>
       <ol id="dedupResults" class="dedup-results"></ol>
     </section>
     <section id="smartTagPanel" class="smart-tag-panel" aria-labelledby="smartTagTitle" hidden>
@@ -212,12 +219,12 @@
         <button id="smartTagCloseBtn" class="btn sm" type="button">返回文件列表</button>
       </div>
       <div class="tag-engine-note">
-        <span id="tagEngineStatus">智能识别 = 元数据 / 检测 + 多引擎 AI 识别（两项任务）</span>
+        <span id="tagEngineStatus">智能识别 = 元数据 / 检测 + 多引擎 AI 识别（五项任务）</span>
         <span id="tagVisionStatus" class="tag-engine-todo">视觉引擎检测中…</span>
       </div>
       <div class="tag-scan-block">
         <div class="tag-block-head">智能识别 <span id="scanDirName" class="tag-file-name"></span></div>
-        <p class="tag-block-desc">对<strong>当前目录下所有视频</strong>一次运行两项任务：① 元数据 / 检测规则；② AI 多引擎识别（CLIP 视觉 / 物体 / 人脸 / 动作）。<strong>结果统一汇总到下方列表</strong>，无需逐个预览。建议上的「视 / 物 / 面 / 动」小标表示来源；点击建议即写入对应视频，反馈样本会用于自动校准阈值。<strong class="cur-legend">高亮行</strong>为当前预览视频。</p>
+        <p class="tag-block-desc">对<strong>当前目录的本页视频</strong>运行五项任务：① 元数据 / 检测规则；② CLIP 视觉；③ 物体；④ 人脸；⑤ 动作。<strong>结果统一汇总到下方列表</strong>，无需逐个预览。建议上的「视 / 物 / 面 / 动」小标表示来源；结果保留至手动清空。可一键全部添加，也可逐项点击「＋」写入对应视频，点击「×」排除建议或移除已添加标签，文件名新标签同时加入标签库，采纳或排除会记录反馈。<strong class="cur-legend">高亮行</strong>为当前预览视频。</p>
         <div class="tag-scan-controls">
           <label class="tag-page-label" for="scanPageSelect">页码</label>
           <select id="scanPageSelect" title="选择页码，逐页识别">
@@ -235,8 +242,9 @@
               <button type="button" data-page-size="100">100 个</button>
             </span>
           </span>
-          <button id="smartScanBtn" class="btn primary sm" type="button" title="一次运行元数据/检测扫描与 CLIP 视觉识别">🚀 智能识别</button>
+          <button id="smartScanBtn" class="btn primary sm" type="button" title="扫描本页视频，匹配所有已启用的非属性标签">🚀 智能识别</button>
           <button id="scanClearBtn" class="btn ghost sm" type="button" disabled>清空结果</button>
+          <button id="scanAcceptAllBtn" class="btn primary sm" type="button" disabled title="把保留结果中所有尚未添加的建议写入对应视频">全部添加标签</button>
         </div>
         <div id="scanTaskProgress" class="scan-task-progress" hidden>
           <div id="scanTaskMeta" class="scan-task state-idle">
@@ -244,13 +252,13 @@
             <span class="task-name">任务 1 · 元数据 / 检测扫描</span>
             <span class="task-state">待运行</span>
           </div>
-          <div id="scanTaskVision" class="scan-task state-idle">
-            <span class="task-dot"></span>
-            <span class="task-name">任务 2 · AI 多引擎识别（视觉 / 物体 / 人脸 / 动作）</span>
-            <span class="task-state">待运行</span>
-          </div>
+<div id="scanTaskclip" class="scan-task state-idle"><span class="task-dot"></span><span class="task-name">任务 2 · CLIP 视觉</span><span class="task-state">待运行</span></div>
+<div id="scanTaskobject" class="scan-task state-idle"><span class="task-dot"></span><span class="task-name">任务 3 · 物体检测</span><span class="task-state">待运行</span></div>
+<div id="scanTaskface" class="scan-task state-idle"><span class="task-dot"></span><span class="task-name">任务 4 · 人脸检测</span><span class="task-state">待运行</span></div>
+<div id="scanTaskaction" class="scan-task state-idle"><span class="task-dot"></span><span class="task-name">任务 5 · 动作识别</span><span class="task-state">待运行</span></div>
         </div>
         <p id="scanStatus" class="scan-status" role="status">尚未识别</p>
+        <p id="scanRetainedCount" class="tag-hint">结果保留至手动清空；全部添加作用于下方所有保留结果。</p>
         <div id="scanResults" class="scan-results"></div>
         <div id="scanPager" class="scan-pager" hidden>
           <button id="scanPrevBtn" class="btn ghost sm" type="button">上一页</button>
@@ -480,6 +488,6 @@
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/static/app.js?v=20261130m"></script>
+<script src="/static/app.js?v=20261130ac"></script>
 </body>
 </html>

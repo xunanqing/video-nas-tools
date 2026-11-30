@@ -24,7 +24,7 @@ MODEL_DIR = Path(
 )
 OBJECT_FILE = "object.onnx"     # YOLOv8n COCO，约 12MB
 FACE_FILE = "face.onnx"         # YOLOv8n-face，约 12MB
-MODEL_VERSION = "detector-yolov8-v1"
+MODEL_VERSION = "detector-yolov8-v2-nms"
 INPUT_SIZE = 640
 MAX_FRAMES = 5
 MIN_CONFIDENCE = 0.25
@@ -106,6 +106,8 @@ def status() -> dict:
                    "reason": "CLIP 多帧时序就绪" if clip["ready"] else clip["reason"],
                    "version": clip["version"]},
     }
+    from . import dinov2
+    engines["dinov2"] = dinov2.status()
     return {"engines": engines, "model_dir": str(MODEL_DIR),
             "any_ready": any(e["ready"] for e in engines.values()),
             "input_size": INPUT_SIZE, "max_frames": MAX_FRAMES}
@@ -136,6 +138,44 @@ for _zh, _en in ZH_TO_COCO.items():
 COCO_TO_ZH["face"] = "人脸"
 
 
+def suppress_duplicate_boxes(items, center=False, threshold=0.5):
+    """Class-aware NMS: retain separate objects while removing overlapping anchors."""
+    def corners(item):
+        a, b, c, d = item["box"]
+        return (a - c / 2, b - d / 2, a + c / 2, b + d / 2) if center else (a, b, c, d)
+
+    kept = []
+    for item in sorted(items, key=lambda item: -item.get("score", 0)):
+        if len(item.get("box", [])) != 4:
+            continue
+        x1, y1, x2, y2 = corners(item)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        duplicate = False
+        for old in kept:
+            if item.get("name") != old.get("name"):
+                continue
+            a, b, c, d = corners(old)
+            intersection = max(0, min(x2, c) - max(x1, a)) * max(0, min(y2, d) - max(y1, b))
+            union = (x2-x1)*(y2-y1) + (c-a)*(d-b) - intersection
+            if union > 0 and intersection / union > threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(item)
+        if len(kept) >= 100:
+            break
+    return kept
+
+
+def clean_preview_frames(result):
+    """Clean cached boxes too; legacy face boxes used the wrong coordinate units."""
+    current = (result.get("ai_box_versions") or {}).get("face") == MODEL_VERSION
+    return [{"t": frame["t"], "objects": suppress_duplicate_boxes([
+        obj for obj in frame.get("objects", []) if current or obj.get("name") != "face"])}
+        for frame in result.get("ai_boxes", [])]
+
+
 def _decode_detections(out, face_only: bool = False,
                        min_score: float = MIN_CONFIDENCE) -> list[dict]:
     """解码 YOLOv8 输出，返回检测框列表。
@@ -157,6 +197,9 @@ def _decode_detections(out, face_only: bool = False,
     if channels < 5:
         return []
     boxes = arr[:4]
+    # The installed object model emits normalized coordinates; face emits pixels.
+    if np.max(np.abs(boxes)) > 2:
+        boxes = boxes / INPUT_SIZE
     scores = arr[4]
     classes = None
     if channels > 5:
@@ -185,7 +228,7 @@ def _decode_detections(out, face_only: bool = False,
             continue
         result.append({"name": name, "score": float(scores[i]),
                        "box": [cx, cy, bw, bh]})
-    return result
+    return suppress_duplicate_boxes(result, center=True)
 
 
 def _decode_yolo(out, face_only: bool = False) -> dict[str, float]:

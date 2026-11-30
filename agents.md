@@ -170,3 +170,56 @@ python run.py
 - 在 [视频查重源码调研与实施计划](docs/video-dedup.md) 查看固定提交的 VDF 源码定位、各阶段范围、验收方法和结果。后续每阶段更新此文档，写明实现、测试环境、复现命令、结果与待验证项，供各 Agent 和 PC 测试同步。
 - 当前开发机是 Intel macOS。用户的 Windows 10 PC 配有双 RTX 2080 Ti，通过 SMB 读取飞牛 NAS。第一阶段合成测试在 macOS 已通过。Windows BAT、实际共享目录及真实素材准确率待在 PC 验收，再进入 pHash、旋转和镜像阶段。
 - Web 扫描延续相对路径边界校验。旋转和元数据编辑在替换文件后保留 mtime，并失效查重缓存。扫描和相似度结果本身不触发任何视频写入或删除。验证使用合成文件或可丢弃测试副本。
+
+## 2026-11-30 交互更新（优先于上文旧调度约定）
+
+- 智能识别拆为任务 1 规则、2 CLIP、3 物体、4 人脸、5 动作，各自显示进度；`/api/ai/scan` 可选 engine=clip/object/face/action，按引擎合并缓存和检测框。
+- 打开面板、改每页、翻页、改规则只选择待执行范围，点击智能识别才提交任务。浏览选择根目录只填输入框，保存才生效。
+- 文件名 #话题作为建议，不自动落库；点击建议「＋」同时保存名称匹配规则到标签库，不进行人脸身份识别。
+- 本机应使用 WorkBuddy Python：`C:\Users\Administrator\.workbuddy\binaries\python\versions\3.13.12\python.exe`。Codex 沙箱内加载 onnxruntime DLL 会拒绝访问，启动需沙箱外执行；不要误用 PATH 的系统 Python。
+- 验证：`python -m unittest discover -s tests -p test_smart_tasks.py -v`；前端资源版本 20261130n。
+
+## 2026-11-30 DINOv2 素材相似
+
+- `app/dinov2.py`：Xenova/dinov2-small FP32 ONNX（88.5MB，底模 facebook/dinov2-small），现有 onnxruntime CPU 推理；224 中心裁剪、CLS 384 维归一化向量。模型放 `.workbuddy/models/dinov2/model.onnx`，可用 `VIDEO_NAS_DINOV2_DIR` 覆盖；帧向量 SQLite 缓存包含绝对路径、文件状态、时间和模型版本。
+- 标签规则 `dinov2`、`references=[{path,time,root}]`；参考路径和时间经 API 校验并绑定根目录，最多 20 张，仅场景/物体/属性分类。标签库「＋ 素材标签」可添加当前播放器画面；采纳建议不自动扩充参考集。
+- `/api/ai/scan` 增加 engine=dinov2，独立任务 6。每个视频均匀抽最多 12 帧，参考画面余弦最大值写 ai_scores.dinov2；命中时间和参考证据写 dinov2_matches，建议可定位播放。此分数不是概率，不保证同源素材，也可能漏短片段。
+- 参考集/根目录/文件状态/模型变化时签名失效，tag_rules 不再使用旧分数。每次任务 6 重做匹配但复用帧向量，保留其他引擎的分数与检测框。保持点击智能识别才执行。
+- 新测试 `tests/test_dinov2.py` 覆盖参考越界、根目录和时间、签名失效、最佳帧证据、独立缓存合并。合成视频真实 ONNX 冒烟：原 0.974 / 转码缩小 0.953 / 不同画面 0.725。前端版本 20261130r。
+
+## 2026-11-30 标签流程与结果管理（优先于上述入口约定）
+
+- 标签库统一为「＋ 新建标签」，移除 vocabMaterialBtn。默认 dinov2/scene/0.8，ID 自动生成，已有预览自动注册当前画面；其他规则仍可选择。已启用标签随智能识别自动调度，参考只需登记一次。
+- scanItems 累积已扫描页，按路径合并；selectRecognitionPage 不再清结果。ensureScanResultsRoot/persistScanResults 按根目录用 localStorage 保存结果与 dismissedSuggestions；翻页、关面板、刷新均保留，清空不删除实例标签。跨目录旧结果用 previewScanFile 直接预览。
+- scanAcceptAllBtn 只采纳保留结果中未添加的建议，串行提交以保留成功项并支持部分失败重试。removeScanLabel 区分已添加（DELETE /api/tags）与候选（负反馈），均从候选移除并记排除状态，清空后重置；不删除本体库标签定义。
+- tagMutationBusy 负责标签写入互斥，syncScanControls 与 recognitionRunning 统一控制按钮；finishRecognition 必须 renderScanResults，避免列表按钮残留 disabled。
+- detectors.suppress_duplicate_boxes 类别内 NMS IoU=0.5；本机 object ONNX 输出归一化坐标，face ONNX 输出像素坐标，解码后统一归一化。MODEL_VERSION=v2-nms，ai_box_versions 按 object/face 分开存，避免一个引擎更新误让另一个引擎命中过期缓存。clean_preview_frames 清理旧缓存重复框和错误旧人脸框。
+- 验证 tests/test_detector_boxes.py、tests/test_smart_ui.js；浏览器隔离测试自动登记、跨页复用、全部采纳、删除、刷新恢复、手动清空均通过。正式服务需重启，静态版本 20261130v。
+
+- 2026-11-30 补充：候选与已添加标签的删除按钮统一定位到 `.scan-tag-chip` 右上角，素材命中时间按钮留在标签外侧。任务 6 缺少配置时明确提示新建并保存参考画面，避免误报模型未就绪。静态版本 20261130w。
+
+## 2026-11-30 统一非属性标签扫描（最新约定）
+
+- 新增 app/smart_labels.py：engine_labels 自动按 category 分发已启用非属性标签，旧 rule 不再限制默认扫描。scene/object/action 走 CLIP，object 同时走 YOLO，action 同时走多帧；person 中姓名只匹配文件名，通用“有人/行人/人群”等可做存在检测。property 不走统一视觉。
+- 新建非属性标签规则 semantic、默认视觉阈值 0.25，描述可选，不要求任何 references。前端 syncVocabFields 隐藏非属性的规则和阈值设置，移除参考图表单和自动登记。属性沿用原规则编辑。
+- 常规 UI 移除任务 6；AI_TASKS 仅 clip/object/face/action，前端状态不把未使用的 DINOv2 算成可运行引擎。/api/ai/scan 默认不选 dinov2，显式 legacy engine=dinov2 API 仍可兼容。
+- tag_rules 对已启用非属性标签统一做名称文件名匹配与模型分数匹配；禁用词条不会又从同名 #话题生成建议。ai_score_signatures 按引擎/标签保存名称、类别、提示词签名，修改后重算。
+- finishRecognition 更新结束摘要并重新渲染控件，避免最后一个引擎跳过时残留“识别中”。结果保留/批量采纳/右上角删除保持。
+- 验证 tests/test_unified_labels.py（5 项）、tests/test_smart_ui.js；隔离页面真实 CLIP 无参考识别三段合成素材通过。静态版本 20261130z。
+
+## 2026-11-30 查重刷新恢复
+
+- /api/dedup/scan 支持 background=true，后台任务由 dedup_job 持有；GET /api/dedup/status 可重新获取状态和完整结果，按当前根目录隔离。同步兼容接口 await shield，刷新/断开不取消后台任务。
+- 前端 restoreDedup/applyDedupStatus 轮询并恢复结果；localStorage.dedupOpenRoot 记录查重面板，刷新自动打开。任务进行中重复提交接回现有任务；清理同步裁剪服务端结果。服务重启仍清空内存状态。
+- 验证：tests/test_dedup_recovery.py（4 项）、tests/test_dedup_recovery_ui.js、既有智能标签 UI；隔离真实 HTTP 两副本查重与结果恢复通过。详见 docs/video-dedup.md；静态版本 20261130aa。
+
+## 2026-11-30 查重进度
+
+- 查重进度回调贯通 cli.scan → web.scan_folder → main.dedup_state.progress，线程安全回主事件循环，按 0.2s 节流。discover/hash/frames/compare/review 五阶段，已完成数量来自实际处理；compare 不枚举完整候选列表来估算总数。
+- renderDedupProgress 显示当前阶段进度条（有总量才显示百分比）、计数、相对文件名和已用时；通过原状态轮询恢复。CLI JSONL 不新增进度记录，保持兼容。测试见 test_dedup_progress.py、test_dedup_recovery.py 与 test_dedup_recovery_ui.js；静态版本 20261130ab。
+
+## 2026-11-30 查重清理凭据持久化（优先于旧的重启清空结果约定）
+
+- app/dedup/session.py 原子保存完成结果与完整 Review 身份快照到 .workbuddy/dedup-review.json，启动按当前根目录恢复原 review_id；保留原 stat 身份，清理前仍核验文件和直接保留项。清理后保存剩余关系，避免重启复现已删除项。运行中的查重仍为内存任务。
+- dedupFeedback 位于操作按钮上方，失败红字 + toast + 滚动定位，部分失败也明显反馈。
+- tests/test_dedup_session.py、tests/test_dedup_trash_ui.js；隔离服务跨真实进程重启后 POST 清理临时文件成功移入 Windows 回收站，保留项仍在，再次重启无已清理项。静态版本 20261130ac。

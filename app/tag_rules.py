@@ -193,6 +193,18 @@ def r_action(label: dict, rel: str, info: dict | None, detection: dict | None) -
     return value
 
 
+def r_dinov2(label, rel, info, detection):
+    from . import dinov2
+    match = (detection or {}).get("dinov2_matches", {}).get(label["id"], {})
+    try:
+        if match.get("signature") != dinov2.label_signature(label):
+            return None
+    except (ValueError, OSError, KeyError):
+        return None
+    value = _ai_score(detection, "dinov2", label["id"])
+    return value if value is not None and value >= label.get("threshold", 0.8) else None
+
+
 RULES = {
     "filename": r_filename,
     "dirname": r_dirname,
@@ -207,14 +219,29 @@ RULES = {
     "object": r_object,
     "face": r_face,
     "action": r_action,
+    "dinov2": r_dinov2,
 }
 
 
 def suggest(rel: str, info: dict | None = None, detection: dict | None = None) -> list:
     """按本体库生成建议；info/detection 为空时只跑轻量规则。"""
     result = []
-    labels = vocabulary.list_labels(enabled_only=True)
+    all_labels = vocabulary.list_labels()
+    labels = [label for label in all_labels if label.get("enabled", True)]
     for label in labels:
+        if label.get("category") in ("object", "person", "scene", "action"):
+            from . import smart_labels
+            match = smart_labels.unified_match(label, rel, detection)
+            if match:
+                confidence, rule_name = match
+                result.append({"name": label["name"], "label_id": label["id"],
+                    "source": "auto", "confidence": round(confidence, 3),
+                    "meta": {"rule": rule_name, "category": label["category"],
+                             "reason": _reason({"rule": rule_name}, confidence)}})
+                continue
+            # Compatibility for explicitly requested legacy reference scans only.
+            if label.get("rule") != "dinov2":
+                continue
         rule = RULES.get(label.get("rule"))
         if rule is None:
             continue
@@ -225,7 +252,7 @@ def suggest(rel: str, info: dict | None = None, detection: dict | None = None) -
             continue
         # 无检测结果时跳过检测/模型规则
         if detection is None and label.get("rule") in (
-            "detection", "vision", "object", "face", "action",
+            "detection", "vision", "object", "face", "action", "dinov2",
         ):
             continue
         try:
@@ -245,6 +272,23 @@ def suggest(rel: str, info: dict | None = None, detection: dict | None = None) -
                 "reason": _reason(label, confidence),
             },
         })
+        if label["rule"] == "dinov2":
+            match = detection["dinov2_matches"][label["id"]]
+            result[-1]["meta"].update(match)
+            result[-1]["meta"]["reason"] = (
+                f"素材相似度 {confidence:.3f} · 命中 {match['time']:.1f} 秒 · "
+                f"参考 {match['reference_path']} @ {match['reference_time']:.1f} 秒")
+    # 文件名中的显式话题是候选标签，用户采纳前不写入标签库。
+    for name in dict.fromkeys(re.findall(r"#([^\s#@()（）]+)", Path(rel).stem)):
+        if len(name) > 80:
+            continue
+        registered = [label for label in all_labels if label.get("name", "").casefold() == name.casefold()]
+        if registered and not any(label.get("enabled", True) for label in registered):
+            continue
+        result.append({"name": name, "label_id": None, "source": "auto",
+                       "confidence": 0.95,
+                       "meta": {"rule": "filename", "category": "person",
+                                "reason": "文件名话题标签（不代表画面身份识别）"}})
     # 同名保留置信度最高的
     merged: dict[str, dict] = {}
     for item in result:
@@ -270,5 +314,6 @@ def _reason(label: dict, confidence: float) -> str:
         "object": "物体检测命中",
         "face": "人脸检测命中",
         "action": "动作时序识别",
+        "dinov2": "DINOv2 素材相似度",
     }
     return f"{mapping.get(rule, rule)} · 置信度 {confidence:.2f}"

@@ -27,7 +27,7 @@ CATEGORY_TEXT = {
 RULES = (
     "filename", "dirname", "resolution", "fps", "codec",
     "duration", "audio", "rotation", "container", "detection",
-    "vision", "object", "face", "action",
+    "vision", "object", "face", "action", "dinov2", "semantic",
 )
 
 
@@ -203,7 +203,7 @@ def get(label_id: str) -> dict | None:
 
 def add(label_id: str, name: str, category: str, rule: str,
         prompts: list | None = None, threshold: float = 0.5,
-        enabled: bool = True) -> dict:
+        enabled: bool = True, references: list | None = None) -> dict:
     label_id = str(label_id).strip()
     name = str(name).strip()
     if not label_id or not name:
@@ -217,6 +217,11 @@ def add(label_id: str, name: str, category: str, rule: str,
         raise ValueError(f"标签 id 已存在: {label_id}")
     entry = _default_entry(label_id, name, category, rule, prompts,
                            float(threshold), bool(enabled))
+    if rule == "dinov2" and category not in ("scene", "object", "property"):
+        raise ValueError("素材相似标签请选择场景、物体或属性分类")
+    if not 0 <= float(threshold) <= 1:
+        raise ValueError("threshold 必须在 0 到 1 之间")
+    entry["references"] = references or []
     data["labels"][label_id] = entry
     _save(data)
     return entry
@@ -254,6 +259,10 @@ def update(label_id: str, changes: dict) -> dict:
         entry["threshold"] = value
     if "enabled" in changes:
         entry["enabled"] = bool(changes["enabled"])
+    if "references" in changes:
+        entry["references"] = changes["references"]
+    if entry["rule"] == "dinov2" and entry["category"] not in ("scene", "object", "property"):
+        raise ValueError("素材相似标签请选择场景、物体或属性分类")
     entry["updated_at"] = time.time()
     _save(data)
     return entry
@@ -270,7 +279,7 @@ def remove(label_id: str) -> bool:
 
 # 阶段 3：反馈样本沉淀与自动阈值校准。
 # 只有分数型规则（模型输出连续置信度）才做校准；规则型标签分数固定，校准无意义。
-SCORE_RULES = ("vision", "object", "face", "action")
+SCORE_RULES = ("vision", "object", "face", "action", "dinov2")
 SAMPLE_LIMIT = 60          # 每类样本上限，FIFO 淘汰最旧的
 MIN_SAMPLES = 3            # 正负各至少 3 条才触发自动校准
 MAX_CALIBRATION_STEP = 0.05  # 单次自动校准最大调整幅度，避免阈值跳变

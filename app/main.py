@@ -24,11 +24,13 @@ from . import ffmpeg_service as ff
 from . import tag_store
 from . import vocabulary
 from . import vision
+from . import smart_labels
 from .config import (BASE_DIR, DATA_DIR, MIME_MAP, VIDEO_EXTS, get_preferences,
                      get_root, load_settings, media_tools, save_settings, set_ffmpeg_dir,
                      set_root, validate_ffmpeg_dir, validate_local_directory)
 from .dedup.media import DecodeMode
 from .dedup.review import Review
+from .dedup.session import load_review, save_review
 from .dedup.web import DISPLAY_LIMIT, invalidate_features, scan_folder
 from .task_queue import TaskQueue, TaskStatus
 
@@ -37,6 +39,9 @@ queue = TaskQueue(workers=2)
 pending_outputs: set[Path] = set()
 dedup_lock = asyncio.Lock()
 dedup_review: tuple[str, Review] | None = None
+dedup_job: asyncio.Task | None = None
+dedup_state: dict = {"status": "idle"}
+DEDUP_REVIEW_FILE = DATA_DIR / ".workbuddy" / "dedup-review.json"
 picker_lock = asyncio.Lock()
 CHUNK_SIZE = 1024 * 1024
 LOGGER = logging.getLogger(__name__)
@@ -384,19 +389,26 @@ class DedupReq(BaseModel):
     threshold: float | None = Field(default=None, ge=0, le=1)
     exact_only: bool | None = None
     decode_mode: DecodeMode | None = None
+    background: bool = False
 
 
-@app.post("/api/dedup/scan")
-async def dedup_scan(req: DedupReq):
+@app.get("/api/dedup/status")
+async def dedup_status():
+    # Only restore results belonging to the currently configured root.
+    if dedup_state.get("root") != str(get_root().resolve()):
+        return {"status": "busy" if dedup_job and not dedup_job.done() else "idle"}
+    return dedup_state
+
+
+async def _run_dedup(req: DedupReq, root: Path, folder: Path, prefs: dict):
     global dedup_review
-    root = get_root().resolve()
-    folder = safe_resolve(req.path)
-    if not folder.is_dir():
-        raise HTTPException(404, "扫描目录不存在")
-    if dedup_lock.locked():
-        raise HTTPException(409, "已有查重扫描正在运行")
+    loop = asyncio.get_running_loop()
+    job_state = dedup_state
+
+    def progress(record: dict):
+        loop.call_soon_threadsafe(job_state.update, {"progress": record})
+
     async with dedup_lock:
-        prefs = get_preferences()
         try:
             result, review = await asyncio.to_thread(
                 scan_folder, root, folder,
@@ -404,12 +416,48 @@ async def dedup_scan(req: DedupReq):
                 prefs["dedup_exact_only"] if req.exact_only is None else req.exact_only,
                 req.decode_mode or prefs["dedup_decode_mode"],
                 excluded_dirs=tuple(prefs["dedup_excluded_dirs"]), workers=prefs["dedup_workers"],
+                progress=progress,
             )
-        except (OSError, sqlite3.Error) as exc:
-            raise HTTPException(503, str(exc)) from exc
-        review_id = uuid.uuid4().hex
-        dedup_review = (review_id, review)
-        return {**result, "review_id": review_id}
+            review_id = uuid.uuid4().hex
+            dedup_review = (review_id, review)
+            completed = {**dedup_state, "status": "done", "result": {**result, "review_id": review_id}}
+            try:
+                await asyncio.to_thread(save_review, DEDUP_REVIEW_FILE, completed, review)
+            except Exception:
+                LOGGER.exception("保存查重结果失败")
+            dedup_state.update(completed)
+        except Exception as exc:
+            LOGGER.exception("查重扫描失败")
+            dedup_state.update(status="failed", error=str(exc))
+    return dedup_state
+
+
+@app.post("/api/dedup/scan")
+async def dedup_scan(req: DedupReq):
+    global dedup_job, dedup_state
+    root = get_root().resolve()
+    folder = safe_resolve(req.path)
+    if not folder.is_dir():
+        raise HTTPException(404, "扫描目录不存在")
+    if dedup_job and not dedup_job.done():
+        if req.background:
+            return await dedup_status()
+        raise HTTPException(409, "已有查重扫描正在运行")
+    if dedup_lock.locked():
+        raise HTTPException(409, "查重结果正在清理，请稍后再试")
+    dedup_state = {"status": "running", "root": str(root), "path": folder.relative_to(root).as_posix(),
+                   "started_at": time.time(),
+                   "progress": {"phase": "discover", "completed": 0, "total": None, "current": ""}}
+    if dedup_state["path"] == ".":
+        dedup_state["path"] = ""
+    dedup_job = asyncio.create_task(_run_dedup(req, root, folder, get_preferences()))
+    if req.background:
+        return dedup_state
+    # Compatibility for existing API callers; disconnects must not cancel the worker.
+    outcome = await asyncio.shield(dedup_job)
+    if outcome["status"] == "failed":
+        raise HTTPException(503, outcome["error"])
+    return outcome["result"]
 
 
 class DedupTrashReq(BaseModel):
@@ -421,13 +469,29 @@ class DedupTrashReq(BaseModel):
 async def trash_duplicates(req: DedupTrashReq):
     from send2trash import send2trash
 
-    if dedup_lock.locked():
+    if (dedup_job and not dedup_job.done()) or dedup_lock.locked():
         raise HTTPException(409, "查重任务正在运行，请稍后再试")
     async with dedup_lock:
         if not dedup_review or req.review_id != dedup_review[0] or dedup_review[1].root != get_root().resolve():
             raise HTTPException(409, "查重结果已过期，请重新扫描")
         try:
-            return await asyncio.to_thread(dedup_review[1].move_to_trash, req.paths, send2trash)
+            outcome = await asyncio.to_thread(dedup_review[1].move_to_trash, req.paths, send2trash)
+            result = dedup_state.get("result")
+            if result and result["review_id"] == req.review_id:
+                deleted = set(outcome["deleted_paths"])
+                result["matches"] = [
+                    {**match, "paths": paths, "path_count": match["path_count"] - len(deleted.intersection(match["paths"]))}
+                    for match in result["matches"]
+                    if len(paths := [p for p in match["paths"] if p not in deleted]) >= 2
+                ]
+                remaining = {p for match in result["matches"] for p in match["paths"]}
+                result["files"] = {p: info for p, info in result["files"].items() if p in remaining}
+                result["selected"] = [p for p in result["selected"] if p in remaining]
+                try:
+                    await asyncio.to_thread(save_review, DEDUP_REVIEW_FILE, dedup_state, dedup_review[1])
+                except Exception:
+                    LOGGER.exception("保存清理后的查重结果失败")
+            return outcome
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -876,14 +940,42 @@ class VocabAddReq(BaseModel):
     id: str
     name: str
     category: str = "object"
-    rule: str = "vision"
+    rule: str = "semantic"
     prompts: list[str] = Field(default_factory=list)
-    threshold: float = 0.5
+    threshold: float = 0.25
     enabled: bool = True
+    references: list[dict] = Field(default_factory=list, max_length=20)
 
 
 class VocabUpdateReq(BaseModel):
     changes: dict = Field(default_factory=dict)
+
+
+async def _validate_references(references):
+    import math
+    if not isinstance(references, list) or len(references) > 20:
+        raise ValueError("参考画面必须是数组，最多 20 张")
+    result = []
+    for ref in references:
+        if not isinstance(ref, dict):
+            raise ValueError("参考画面格式错误")
+        if ref.get("root") and ref["root"] != str(get_root().resolve()):
+            raise ValueError("参考画面属于其他根目录，请重新选择")
+        path = require_video(safe_resolve(str(ref.get("path", ""))))
+        try:
+            second = float(ref.get("time", 0))
+        except (TypeError, ValueError):
+            raise ValueError("参考时间必须是非负秒数")
+        if not math.isfinite(second) or second < 0:
+            raise ValueError("参考时间必须是非负秒数")
+        from .dedup.media import probe_duration
+        duration = await asyncio.to_thread(probe_duration, path)
+        if second >= duration:
+            raise ValueError("参考时间超出视频时长")
+        value = {"path": rel_posix(path), "time": second, "root": str(get_root().resolve())}
+        if value not in result:
+            result.append(value)
+    return result
 
 
 @app.get("/api/vocabulary")
@@ -900,8 +992,11 @@ async def get_vocabulary(category: Optional[str] = None):
 @app.post("/api/vocabulary")
 async def add_vocabulary(req: VocabAddReq):
     try:
+        references = await _validate_references(req.references)
+        if req.rule == "dinov2" and not references:
+            raise ValueError("DINOv2 标签需要至少一张参考画面")
         entry = vocabulary.add(req.id, req.name, req.category, req.rule,
-                               req.prompts, req.threshold, req.enabled)
+                               req.prompts, req.threshold, req.enabled, references)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"label": entry}
@@ -910,6 +1005,11 @@ async def add_vocabulary(req: VocabAddReq):
 @app.put("/api/vocabulary/{label_id}")
 async def update_vocabulary(label_id: str, req: VocabUpdateReq):
     try:
+        if "references" in req.changes:
+            req.changes["references"] = await _validate_references(req.changes["references"])
+        effective = {**(vocabulary.get(label_id) or {}), **req.changes}
+        if effective.get("rule") == "dinov2" and not effective.get("references"):
+            raise ValueError("DINOv2 标签需要至少一张参考画面")
         entry = vocabulary.update(label_id, req.changes)
     except ValueError as e:
         raise HTTPException(404 if "不存在" in str(e) else 400, str(e))
@@ -1005,7 +1105,9 @@ async def get_detection(path: str):
     p = require_video(safe_resolve(path))
     cached = _detections_load().get(_detect_key(p))
     if cached and cached.get("status") == "done":
-        return {"status": "done", "result": cached["result"],
+        result = dict(cached["result"])
+        result["ai_boxes"] = detectors.clean_preview_frames(result)
+        return {"status": "done", "result": result,
                 "updated_at": cached.get("updated_at")}
     return {"status": "none"}
 
@@ -1130,6 +1232,7 @@ class AIScanReq(BaseModel):
     page: int = 1
     page_size: int = 20
     force: bool = False
+    engine: Optional[str] = None
 
 
 @app.post("/api/ai/scan")
@@ -1146,9 +1249,15 @@ async def run_ai_scan(req: AIScanReq):
     st = detectors.status()
     # 引擎名 → 本体库 rule：status() 用 clip 表示 CLIP，规则引擎里叫 vision
     engine_rule = {"clip": "vision", "object": "object",
-                   "face": "face", "action": "action"}
+                   "face": "face", "action": "action", "dinov2": "dinov2"}
     rules = {engine_rule.get(name, name)
              for name, info in st["engines"].items() if info["ready"]}
+    if req.engine is not None:
+        if req.engine not in engine_rule:
+            raise HTTPException(400, "无效引擎")
+        rules &= {engine_rule[req.engine]}
+    else:
+        rules.discard("dinov2")
     if not rules:
         raise HTTPException(503, "所有识别引擎均未就绪：" + st["engines"]["clip"]["reason"])
 
@@ -1168,10 +1277,13 @@ async def run_ai_scan(req: AIScanReq):
     pages = max(1, (total + req.page_size - 1) // req.page_size)
     page = min(req.page, pages)
     selected = videos[(page - 1) * req.page_size: page * req.page_size]
-    labels = [l for l in vocabulary.list_labels(enabled_only=True)
-              if l.get("rule") in rules]
+    enabled_labels = vocabulary.list_labels(enabled_only=True)
+    labels = [label for rule in sorted(rules)
+              for label in smart_labels.engine_labels(enabled_labels, rule)]
     if not labels:
-        raise HTTPException(400, "本体库中未启用任何模型标签，请先在「标签库」启用")
+        reason = ("暂无启用的素材相似标签：请预览参考素材，在「标签库」新建标签并保存参考画面"
+                  if req.engine == "dinov2" else "未启用对应模型标签")
+        return {"skipped": True, "reason": reason}
     rel = rel_posix(d)
 
     async def job(on_progress):
@@ -1181,18 +1293,56 @@ async def run_ai_scan(req: AIScanReq):
             cached = _detections_load().get(key) or {}
             cached_result = cached.get("result") or {}
             # 旧缓存只有 ai_scores 没有 ai_boxes，需要重算一次以补齐预览检测框
-            has_scores = bool(cached_result.get("ai_scores")) and "ai_boxes" in cached_result
-            if not req.force and has_scores:
+            cached_scores = cached_result.get("ai_scores") or {}
+            has_scores = all(l["id"] in cached_scores.get(l["rule"], {})
+                             for l in labels) and "ai_boxes" in cached_result
+            signatures = cached_result.get("ai_score_signatures") or {}
+            has_scores = has_scores and all(
+                signatures.get(l["rule"], {}).get(l["id"]) == smart_labels.score_signature(l)
+                for l in labels)
+            if any((cached_result.get("ai_box_versions") or {}).get(rule) != detectors.MODEL_VERSION
+                   for rule in rules & {"object", "face"}):
+                has_scores = False
+            if not req.force and has_scores and "dinov2" not in rules:
                 done += 1
                 on_progress(done / max(1, len(selected)))
                 continue
+            dino_matches = None
+            ordinary = [l for l in labels if l["rule"] != "dinov2"]
             scores, boxes = await asyncio.to_thread(
-                detectors.score_video, p, labels, True)
+                detectors.score_video, p, ordinary, True) if ordinary else ({}, [])
+            if "dinov2" in rules:
+                from . import dinov2
+                dino_labels = [l for l in labels if l["rule"] == "dinov2"]
+                if dino_labels:
+                    scores["dinov2"], dino_matches = await asyncio.to_thread(
+                        dinov2.score_video, p, dino_labels)
+            if any(not scores.get(rule) for rule in {l["rule"] for l in labels}):
+                raise RuntimeError(f"{p.name} 引擎推理失败，未生成分数")
             data = _detections_load()
             old = data.get(key) or {}
             result = dict(old.get("result") or {})
-            result["ai_scores"] = scores
-            result["ai_boxes"] = boxes
+            result["ai_scores"] = {**(result.get("ai_scores") or {}), **scores}
+            result["ai_score_signatures"] = {**(result.get("ai_score_signatures") or {}),
+                **{rule: {l["id"]: smart_labels.score_signature(l) for l in labels if l["rule"] == rule}
+                   for rule in scores}}
+            if dino_matches is not None:
+                result["dinov2_matches"] = dino_matches
+            # 每个引擎独立运行时保留其他引擎的框，重跑则替换本引擎旧框。
+            box_rules = rules & {"object", "face"}
+            merged_boxes = {}
+            for frame in detectors.clean_preview_frames(result):
+                kept = [obj for obj in frame["objects"]
+                        if ("face" if obj.get("name") == "face" else "object") not in box_rules]
+                if kept:
+                    merged_boxes.setdefault(frame["t"], []).extend(kept)
+            for frame in boxes:
+                merged_boxes.setdefault(frame["t"], []).extend(frame["objects"])
+            result["ai_boxes"] = [{"t": t, "objects": objs}
+                                  for t, objs in sorted(merged_boxes.items())]
+            if box_rules:
+                result["ai_box_versions"] = {**(result.get("ai_box_versions") or {}),
+                                            **{rule: detectors.MODEL_VERSION for rule in box_rules}}
             if "vision" in scores:
                 result["vision_scores"] = scores["vision"]
             types = list(dict.fromkeys([*(old.get("types") or []), "ai"]))
@@ -1501,8 +1651,16 @@ async def clear_tasks():
 
 @app.on_event("startup")
 async def on_startup():
+    global dedup_state, dedup_review
     await queue.set_workers(get_preferences()["processing_workers"])
     root = get_root()
+    try:
+        restored = await asyncio.to_thread(load_review, DEDUP_REVIEW_FILE, root.resolve())
+        if restored:
+            dedup_state, review = restored
+            dedup_review = (dedup_state["result"]["review_id"], review)
+    except Exception:
+        LOGGER.exception("恢复查重结果失败，请重新扫描")
     if not load_settings().get("root"):
         print(f"[i] 未配置根目录，默认使用: {root}（可通过设置页修改）")
     for binary in media_tools():

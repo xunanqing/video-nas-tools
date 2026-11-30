@@ -224,6 +224,18 @@ body.selecting-files .grid-item img { pointer-events: none; }
   background: #f0fdf4; color: #166534; font-size: 12px; cursor: pointer;
 }
 .smart-tag-pill:hover { background: #dcfce7; }
+.scan-tag-actions { display: inline-flex; align-items: center; gap: 5px; margin: 6px 8px 3px 0; }
+.scan-tag-chip { position: relative; display: inline-flex; align-items: center; }
+.scan-tag-chip > .tag-remove {
+  position: absolute; top: -6px; right: -5px; z-index: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 17px; height: 17px; padding: 0; border: 1px solid #fca5a5; border-radius: 50%;
+  background: #fff; color: var(--red); cursor: pointer; font-size: 13px; line-height: 1;
+}
+.scan-tag-chip > .tag-remove:hover { background: #fee2e2; }
+.scan-tag-chip .smart-tag-pill { padding-right: 12px; }
+.scan-tag-actions button:disabled { cursor: default; opacity: .5; }
+.saved-scan-tag { color: #166534; font-size: 12px; padding: 4px 12px 4px 8px; border: 1px solid #bbf7d0; border-radius: 999px; background: #f0fdf4; }
 .pill-src {
   padding: 0 3px; border-radius: 3px; background: #e0f2fe; color: #075985;
   font-size: 10px; font-weight: 600; line-height: 1.4;
@@ -300,6 +312,10 @@ body.selecting-files .grid-item img { pointer-events: none; }
 }
 #dedupThreshold { width: 66px; }
 #dedupStatus, #dedupFeedback, #dedupSelection { color: var(--muted); }
+#dedupFeedback[data-state="error"] { color: var(--red); font-weight: 600; }
+.dedup-progress { margin: 10px 0 16px; font-size: 13px; }
+.dedup-progress progress { display: block; width: 100%; height: 12px; margin: 8px 0; accent-color: var(--primary); }
+.dedup-progress-file { color: var(--muted); overflow-wrap: anywhere; }
 .dedup-actions {
   position: sticky; top: 0; z-index: 1;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;

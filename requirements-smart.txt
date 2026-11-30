@@ -9,4 +9,5 @@ tokenizers>=0.15
 # 模型需另行下载到数据目录（不会被 Git 纳入版本库）：
 #   .workbuddy/models/clip/       CLIP 量化 ONNX（约 149MB）
 #   .workbuddy/models/detectors/  object.onnx + face.onnx（约 24MB）
+#   .workbuddy/models/dinov2/     model.onnx（DINOv2 Small，约 88.5MB）
 # 详见 README「启用 AI 多引擎识别」。

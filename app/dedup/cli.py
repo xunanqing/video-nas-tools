@@ -41,7 +41,7 @@ class ScanOptions:
     workers: int = 1
 
 
-def discover(roots: list[Path], excluded_dirs: tuple[str, ...] = ()) -> tuple[dict[int, list[VideoFile]], int]:
+def discover(roots: list[Path], excluded_dirs: tuple[str, ...] = (), progress=None) -> tuple[dict[int, list[VideoFile]], int]:
     by_size: dict[int, list[VideoFile]] = defaultdict(list)
     seen: set[Path] = set()
     errors = 0
@@ -63,6 +63,8 @@ def discover(roots: list[Path], excluded_dirs: tuple[str, ...] = ()) -> tuple[di
             continue
         for directory, dirs, names in os.walk(root, onerror=on_error):
             folder = Path(directory)
+            if progress:
+                progress({"phase": "discover", "completed": len(seen), "total": None, "current": str(folder)})
             dirs[:] = sorted(name for name in dirs
                              if name.casefold() not in excluded_names
                              and folder / name not in absolute
@@ -77,6 +79,8 @@ def discover(roots: list[Path], excluded_dirs: tuple[str, ...] = ()) -> tuple[di
                     video = VideoFile.read(path)
                     by_size[video.size].append(video)
                     seen.add(path)
+                    if progress:
+                        progress({"phase": "discover", "completed": len(seen), "total": None, "current": str(path)})
                 except OSError as exc:
                     on_error(exc)
     return by_size, errors
@@ -102,8 +106,9 @@ def extract_visual_feature(video: VideoFile, samples: int, decode_mode: DecodeMo
     return duration, data
 
 
-def visual_features(videos, cache: FeatureCache, args: ScanOptions):
+def visual_features(videos, cache: FeatureCache, args: ScanOptions, progress=None, total=0):
     kind = f"gray32-bicubic-display-v1:{args.samples}"
+    completed = 0
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         for batch in batched(videos, args.workers):
             pending = []
@@ -115,6 +120,8 @@ def visual_features(videos, cache: FeatureCache, args: ScanOptions):
                     pending.append((video, None, executor.submit(
                         extract_visual_feature, video, args.samples, args.decode_mode)))
             for video, cached, future in pending:
+                if progress:
+                    progress({"phase": "frames", "completed": completed, "total": total, "current": str(video.path)})
                 try:
                     if future is not None:
                         duration, data = future.result()
@@ -126,6 +133,9 @@ def visual_features(videos, cache: FeatureCache, args: ScanOptions):
                 except (OSError, MediaError, ValueError) as exc:
                     LOGGER.warning("%s 视频抽帧失败，%s", video.path, exc)
                     yield None, False
+                completed += 1
+                if progress:
+                    progress({"phase": "frames", "completed": completed, "total": total, "current": str(video.path)})
 
 
 def emit(record: dict) -> None:
@@ -135,25 +145,38 @@ def emit(record: dict) -> None:
 def scan(
     args: ScanOptions, cache: FeatureCache, report: Callable[[dict], None] = emit,
     snapshots: dict[Path, VideoFile] | None = None,
+    progress: Callable[[dict], None] | None = None,
 ) -> int:
-    files_by_size, errors = discover(args.roots, args.excluded_dirs)
+    if progress:
+        progress({"phase": "discover", "completed": 0, "total": None, "current": ""})
+    files_by_size, errors = discover(args.roots, args.excluded_dirs, progress)
     if snapshots is not None:
         snapshots.update((video.path, video) for videos in files_by_size.values() for video in videos)
     total = sum(map(len, files_by_size.values()))
     LOGGER.info("发现 %d 个视频", total)
     digests: dict[Path, bytes] = {}
     exact_hits = exact_groups = 0
+    hash_total = sum(len(videos) for videos in files_by_size.values() if len(videos) > 1)
+    hash_done = 0
+    if progress:
+        progress({"phase": "hash", "completed": 0, "total": hash_total, "current": ""})
     for videos in files_by_size.values():
         if len(videos) < 2:
             continue
         by_digest: dict[bytes, list[Path]] = defaultdict(list)
         for video in videos:
+            if progress:
+                progress({"phase": "hash", "completed": hash_done, "total": hash_total, "current": str(video.path)})
             try:
                 digest, hit = full_digest(video, cache, args.refresh)
             except OSError as exc:
                 LOGGER.warning("%s 文件哈希失败，%s", video.path, exc)
                 errors += 1
                 continue
+            finally:
+                hash_done += 1
+                if progress:
+                    progress({"phase": "hash", "completed": hash_done, "total": hash_total, "current": str(video.path)})
             exact_hits += hit
             digests[video.path] = digest
             by_digest[digest].append(video.path)
@@ -166,7 +189,7 @@ def scan(
     if not args.exact_only:
         features = []
         videos = (video for group in files_by_size.values() for video in group)
-        for index, (feature, hit) in enumerate(visual_features(videos, cache, args), start=1):
+        for index, (feature, hit) in enumerate(visual_features(videos, cache, args, progress, total), start=1):
             visual_hits += hit
             if feature is None:
                 errors += 1
@@ -177,6 +200,8 @@ def scan(
             if index % 100 == 0 or index == total:
                 LOGGER.info("抽帧进度 %d/%d", index, total)
 
+        if progress:
+            progress({"phase": "compare", "completed": 0, "total": None, "current": ""})
         for left, right in duration_candidates(features, args.duration_ratio, args.duration_seconds):
             if left.video.size == right.video.size:
                 digest = digests.get(left.video.path)
@@ -184,6 +209,9 @@ def scan(
                     continue
             candidates += 1
             match = compare(left, right, args.threshold)
+            if progress:
+                progress({"phase": "compare", "completed": candidates, "total": None,
+                          "current": str(left.video.path), "matches": exact_groups + visual_pairs + int(match is not None)})
             if match is not None:
                 similarity, count = match
                 report({

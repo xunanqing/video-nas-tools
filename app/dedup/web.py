@@ -1,5 +1,7 @@
 import shutil
 import sqlite3
+import time
+from collections.abc import Callable
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -16,6 +18,7 @@ DISPLAY_LIMIT = 200
 def scan_folder(
     root: Path, path: Path, threshold: float, exact_only: bool, decode_mode: DecodeMode = "auto",
     *, excluded_dirs: tuple[str, ...] = (), workers: int = 1,
+    progress: Callable[[dict], None] | None = None,
 ) -> tuple[dict, Review]:
     if not exact_only and not all(shutil.which(binary) for binary in media_tools()):
         raise FileNotFoundError("内容查重需要 FFmpeg 和 FFprobe，也可以选择仅查找相同文件")
@@ -23,6 +26,20 @@ def scan_folder(
     matches = []
     summary = {}
     snapshots: dict[Path, VideoFile] = {}
+    last_update = 0.0
+    last_phase = None
+
+    def update(record: dict) -> None:
+        nonlocal last_update, last_phase
+        if progress is None:
+            return
+        now = time.monotonic()
+        if record["phase"] == last_phase and now - last_update < 0.2 and record["completed"] != record["total"]:
+            return
+        last_update, last_phase = now, record["phase"]
+        current = record.get("current")
+        relative = Path(current).relative_to(root).as_posix() if current else ""
+        progress({**record, "current": relative})
 
     def collect(record: dict) -> None:
         if record["type"] == "summary":
@@ -42,24 +59,31 @@ def scan_folder(
     with closing(sqlite3.connect(cache_path, timeout=10)) as db:
         options = ScanOptions([path], threshold=threshold, exact_only=exact_only, decode_mode=decode_mode,
                               excluded_dirs=excluded_dirs, workers=workers)
-        scan(options, FeatureCache(db), collect, snapshots=snapshots)
-    return _build_review(root, path, matches, summary, snapshots)
+        scan(options, FeatureCache(db), collect, snapshots=snapshots, progress=update)
+    return _build_review(root, path, matches, summary, snapshots, progress=update)
 
 
 def _build_review(
     root: Path, folder: Path, matches: list[dict], summary: dict, snapshots: dict[Path, VideoFile],
+    progress=None,
 ) -> tuple[dict, Review]:
     files, descriptions, unavailable = {}, {}, set()
     can_probe = shutil.which(media_tools()[1]) is not None
     exact_metadata = {}
     groups, visible_matches = [], []
     memberships = defaultdict(list)
+    review_total = len({p for match in matches for p in match["paths"]})
+    review_done = 0
+    if progress:
+        progress({"phase": "review", "completed": 0, "total": review_total, "current": ""})
     for match in matches:
         digest = match.get("sha256")
         for relative in match["paths"]:
             if relative in files or relative in unavailable:
                 continue
             video = snapshots[folder / relative]
+            if progress:
+                progress({"phase": "review", "completed": review_done, "total": review_total, "current": str(video.path)})
             try:
                 video.verify()
                 metadata = exact_metadata.get(digest)
@@ -71,6 +95,10 @@ def _build_review(
             except OSError:
                 unavailable.add(relative)
                 continue
+            finally:
+                review_done += 1
+                if progress:
+                    progress({"phase": "review", "completed": review_done, "total": review_total, "current": str(video.path)})
             files[relative] = video
             descriptions[relative] = {
                 **describe_video(video, metadata), "path": video.path.relative_to(root).as_posix(),
