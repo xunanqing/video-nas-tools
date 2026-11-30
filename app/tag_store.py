@@ -116,11 +116,25 @@ def all_tags() -> dict:
             for k, v in result.items()}
 
 
-def suggest(rel: str) -> list:
-    """智能标签建议的扩展点。
+def files_with_tag(name: str) -> list:
+    """反查：返回打过指定标签（按名称）的文件相对路径列表。"""
+    name = str(name).strip()
+    if not name:
+        return []
+    data = _load()
+    return sorted(rel for rel, item in data["items"].items()
+                  if any(t.get("name") == name for t in item.get("tags", [])))
 
-    当前返回空列表。后续接入规则引擎或本地模型时，只需在此返回
-    [{"name", "source": "auto", "confidence", "meta"}] 即可，
-    前端与 API 无需改动。
+
+def suggest(rel: str, info: dict | None = None, detection: dict | None = None) -> list:
+    """智能标签建议，委托给本体库驱动的规则引擎。
+
+    info 为 probe 元数据、detection 为检测结果缓存；缺省时只跑轻量规则。
+    返回项含 name / label_id / source / confidence / meta。
     """
-    return []
+    from .tag_rules import suggest as _suggest
+    try:
+        return _suggest(rel, info, detection)
+    except Exception:
+        # 建议功能不应影响主流程（元数据/标签读取）
+        return []

@@ -34,6 +34,11 @@ DEFAULT_PREFERENCES = {
     "processing_workers": 2,
     "output_dir": "",
     "cache_dir": "",
+    # 智能识别两项任务的默认执行参数（两任务共用每页数量，保证结果对齐同一批视频）
+    "smart_page_size": 20,        # 打开智能标签时「每页」输入框的默认值
+    "smart_ai_enabled": True,     # 任务 2 是否默认执行
+    "preview_boxes": True,        # 预览时默认显示 YOLO 检测框
+    "box_min_score": 0.25,        # 检测框最低置信度
 }
 
 

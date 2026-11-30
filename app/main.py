@@ -19,8 +19,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import detectors
 from . import ffmpeg_service as ff
 from . import tag_store
+from . import vocabulary
+from . import vision
 from .config import (BASE_DIR, DATA_DIR, MIME_MAP, VIDEO_EXTS, get_preferences,
                      get_root, load_settings, media_tools, save_settings, set_ffmpeg_dir,
                      set_root, validate_ffmpeg_dir, validate_local_directory)
@@ -139,6 +142,10 @@ class PreferencesReq(BaseModel):
     processing_workers: int = Field(ge=1, le=8)
     output_dir: str
     cache_dir: str
+    smart_page_size: int = Field(default=20, ge=1, le=200)
+    smart_ai_enabled: bool = True
+    preview_boxes: bool = True
+    box_min_score: float = Field(default=0.25, ge=0.05, le=0.95)
 
 
 def normalize_exclusions(rules: list[str]) -> list[str]:
@@ -661,6 +668,30 @@ async def probe_file(path: str):
 
 # ---------- 元数据读取 / 编辑 ----------
 
+def _detection_for(p: Path) -> dict | None:
+    """读取已完成检测的缓存结果，供规则引擎使用。"""
+    cached = _detections_load().get(_detect_key(p))
+    if cached and cached.get("status") == "done":
+        return cached.get("result")
+    return None
+
+
+async def _suggest_for(p: Path, rel: str, info: dict | None = None) -> tuple[list, bool]:
+    """统一智能标签入口：元数据视图与目录扫描共用，确保两者命中一致。
+
+    info 缺省时探测元数据（detailed=False 已含规则所需全部字段）；
+    始终读取检测缓存。返回 (suggestions, probed)。
+    """
+    probed = info is not None
+    if info is None:
+        try:
+            info = await ff.probe(p, detailed=False)
+            probed = True
+        except Exception:  # noqa: BLE001
+            info = None
+    return tag_store.suggest(rel, info, _detection_for(p)), probed
+
+
 @app.get("/api/metadata")
 async def get_metadata(path: str):
     """完整元数据：容器/流标签、章节，以及本地标签。"""
@@ -673,7 +704,8 @@ async def get_metadata(path: str):
     info["name"] = p.name
     info["path"] = rel
     info["tags"] = tag_store.get(rel)
-    info["suggestions"] = tag_store.suggest(rel)  # 智能标签扩展点
+    # 智能标签：与目录扫描共用同一建议逻辑（此处 info 已探测，零额外开销）
+    info["suggestions"], _ = await _suggest_for(p, rel, info)
     return info
 
 
@@ -733,12 +765,14 @@ class TagReq(BaseModel):
     source: str = "manual"
     confidence: float = 1.0
     meta: dict = Field(default_factory=dict)
+    label_id: Optional[str] = None
 
 
 class TagDeleteReq(BaseModel):
     path: str
     name: str
     source: Optional[str] = None
+    label_id: Optional[str] = None
 
 
 @app.get("/api/tags")
@@ -751,12 +785,72 @@ async def get_tags(path: str = ""):
             "suggestions": tag_store.suggest(rel)}
 
 
+@app.get("/api/tags/files")
+async def tag_linked_files(name: str):
+    """反查：某标签关联了哪些视频（相对路径列表）。"""
+    return {"name": name, "files": tag_store.files_with_tag(name)}
+
+
+@app.get("/api/tags/scan")
+async def scan_tags(path: str = Query(""), page: int = Query(1, ge=1),
+                    page_size: int = Query(20, ge=1, le=200)):
+    """分页扫描目录下视频并生成建议，与「当前视频建议」用同一套逻辑。
+
+    始终探测元数据 + 读检测缓存（与 /api/metadata 命中一致）；
+    每页只 probe 当前页文件，并发限 4 避免 ffprobe 风暴。结果不落库，前端按需采纳。
+    """
+    rel_dir = "" if path in ("", ".") else path
+    d = safe_resolve(rel_dir)
+    if not d.is_dir():
+        raise HTTPException(404, "目录不存在")
+
+    videos = []
+    try:
+        for item in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+            if (item.is_file() and item.suffix.lower() in VIDEO_EXTS
+                    and ".rot_tmp_" not in item.name
+                    and not item.name.startswith(".output_tmp_")):
+                videos.append(item)
+    except OSError as e:
+        raise HTTPException(500, f"读取目录失败: {e}")
+
+    total = len(videos)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, pages)
+    chunk = videos[(page - 1) * page_size: page * page_size]
+
+    sem = asyncio.Semaphore(4)
+
+    async def one(p: Path) -> dict:
+        rel = rel_posix(p)
+        async with sem:
+            suggestions, probed = await _suggest_for(p, rel)
+        return {
+            "name": p.name,
+            "path": rel,
+            "suggestions": suggestions,
+            "tags": tag_store.get(rel),
+            "probed": probed,
+        }
+
+    items = await asyncio.gather(*(one(p) for p in chunk))
+    return {"path": rel_dir, "total": total, "page": page, "page_size": page_size,
+            "pages": pages, "items": list(items)}
+
+
 @app.post("/api/tags")
 async def add_tag(req: TagReq):
     p = require_video(safe_resolve(req.path))
     rel = rel_posix(p)
+    meta = dict(req.meta or {})
+    if req.label_id:
+        meta["label_id"] = req.label_id
+        # 采纳智能建议时沉淀正样本（含分数），用于阶段 3 阈值自动校准
+        if req.source in ("auto", "detected"):
+            vocabulary.feedback(req.label_id, accepted=True,
+                                score=req.confidence, path=rel)
     try:
-        tags = tag_store.add(rel, req.name, req.source, req.confidence, req.meta)
+        tags = tag_store.add(rel, req.name, req.source, req.confidence, meta)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"tags": tags}
@@ -766,7 +860,110 @@ async def add_tag(req: TagReq):
 async def delete_tag(req: TagDeleteReq):
     p = require_video(safe_resolve(req.path))
     rel = rel_posix(p)
+    # 删除自动标签视为一次纠正反馈：从原标签取回分数沉淀负样本
+    if req.label_id:
+        existing = next((t for t in tag_store.get(rel)
+                         if t.get("name") == req.name and
+                         (not req.source or t.get("source") == req.source)), None)
+        score = existing.get("confidence") if existing else None
+        vocabulary.feedback(req.label_id, accepted=False, score=score, path=rel)
     return {"tags": tag_store.remove(rel, req.name, req.source)}
+
+
+# ---------- 标签本体库（智能标签扩展点） ----------
+
+class VocabAddReq(BaseModel):
+    id: str
+    name: str
+    category: str = "object"
+    rule: str = "vision"
+    prompts: list[str] = Field(default_factory=list)
+    threshold: float = 0.5
+    enabled: bool = True
+
+
+class VocabUpdateReq(BaseModel):
+    changes: dict = Field(default_factory=dict)
+
+
+@app.get("/api/vocabulary")
+async def get_vocabulary(category: Optional[str] = None):
+    labels = vocabulary.list_labels(category=category)
+    linked = tag_store.all_tags()
+    for label in labels:
+        label["linked_count"] = linked.get(label["name"], {}).get("count", 0)
+    return {"labels": labels,
+            "categories": vocabulary.CATEGORY_TEXT,
+            "rules": list(vocabulary.RULES)}
+
+
+@app.post("/api/vocabulary")
+async def add_vocabulary(req: VocabAddReq):
+    try:
+        entry = vocabulary.add(req.id, req.name, req.category, req.rule,
+                               req.prompts, req.threshold, req.enabled)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"label": entry}
+
+
+@app.put("/api/vocabulary/{label_id}")
+async def update_vocabulary(label_id: str, req: VocabUpdateReq):
+    try:
+        entry = vocabulary.update(label_id, req.changes)
+    except ValueError as e:
+        raise HTTPException(404 if "不存在" in str(e) else 400, str(e))
+    return {"label": entry}
+
+
+@app.delete("/api/vocabulary/{label_id}")
+async def delete_vocabulary(label_id: str):
+    if not vocabulary.remove(label_id):
+        raise HTTPException(404, "标签不存在")
+    return {"ok": True}
+
+
+class VocabFeedbackReq(BaseModel):
+    score: Optional[float] = None
+    path: str = ""
+
+
+@app.post("/api/vocabulary/{label_id}/feedback")
+async def vocabulary_feedback(label_id: str, accepted: bool = Query(...),
+                              req: VocabFeedbackReq | None = Body(None)):
+    entry = vocabulary.feedback(
+        label_id, accepted, score=req.score if req else None,
+        path=req.path or None if req else None)
+    if entry is None:
+        raise HTTPException(404, "标签不存在")
+    return {"label": entry}
+
+
+@app.get("/api/vocabulary/{label_id}/samples")
+async def vocabulary_samples(label_id: str):
+    """查看某标签沉淀的正负反馈样本。"""
+    data = vocabulary.samples(label_id)
+    if data is None:
+        raise HTTPException(404, "标签不存在")
+    return data
+
+
+@app.post("/api/vocabulary/{label_id}/calibrate")
+async def vocabulary_calibrate(label_id: str, apply: bool = Query(True)):
+    """按样本分布计算并应用建议阈值；样本不足时不改动。"""
+    result = vocabulary.calibrate(label_id, apply=apply)
+    if result is None:
+        raise HTTPException(404, "标签不存在")
+    return result
+
+
+@app.post("/api/vocabulary/{label_id}/feedback/reset")
+async def vocabulary_reset_feedback(label_id: str, clear_samples: bool = Query(True)):
+    """重置采纳/纠正计数，可选同时清空沉淀样本。"""
+    entry = vocabulary.reset_feedback(label_id, clear_samples=clear_samples)
+    if entry is None:
+        raise HTTPException(404, "标签不存在")
+    return {"label": entry}
 
 
 # ---------- 智能检测（黑帧 / 静音 / 场景切换） ----------
@@ -841,6 +1038,175 @@ async def run_detection(req: DetectReq):
     task = await queue.submit(
         "detect", f"检测 {p.name}", rel, rel, job)
     return {"taskId": task.id, "status": task.status}
+
+
+# ---------- CLIP 视觉识别（阶段 2） ----------
+
+@app.get("/api/vision/status")
+async def get_vision_status():
+    """视觉引擎就绪状态：依赖、模型、版本、参数。"""
+    return vision.status()
+
+
+class VisionScanReq(BaseModel):
+    path: str = ""
+    page: int = 1
+    page_size: int = 20
+    force: bool = False
+
+
+@app.post("/api/vision/scan")
+async def run_vision_scan(req: VisionScanReq):
+    """对目录当前页的视频跑 CLIP 视觉识别，分数写入检测缓存。
+
+    分数存于 detections.json 的 result['vision_scores']，
+    /api/metadata 与 /api/tags/scan 通过 _detection_for 自动读取，
+    r_vision 规则随即生效。已缓存的图像向量不重复计算（force=true 强制重算）。
+    """
+    if req.page < 1 or not 1 <= req.page_size <= 200:
+        raise HTTPException(400, "page 从 1 起，page_size 1~200")
+    ready = vision.status()
+    if not ready["ready"]:
+        raise HTTPException(503, ready["reason"])
+    rel_dir = "" if req.path in ("", ".") else req.path
+    d = safe_resolve(rel_dir)
+    if not d.is_dir():
+        raise HTTPException(404, "目录不存在")
+
+    videos = []
+    try:
+        for item in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+            if (item.is_file() and item.suffix.lower() in VIDEO_EXTS
+                    and ".rot_tmp_" not in item.name
+                    and not item.name.startswith(".output_tmp_")):
+                videos.append(item)
+    except OSError as e:
+        raise HTTPException(500, f"读取目录失败: {e}")
+
+    total = len(videos)
+    pages = max(1, (total + req.page_size - 1) // req.page_size)
+    page = min(req.page, pages)
+    selected = videos[(page - 1) * req.page_size: page * req.page_size]
+    labels = [l for l in vocabulary.list_labels(enabled_only=True)
+              if l.get("rule") == "vision"]
+    if not labels:
+        raise HTTPException(400, "本体库中未启用任何视觉标签，请先在「标签库」启用")
+    rel = rel_posix(d)
+
+    async def job(on_progress):
+        done = 0
+        for p in selected:
+            if req.force:
+                vision.invalidate(p)
+            scores = await asyncio.to_thread(vision.score_video, p, labels)
+            data = _detections_load()
+            key = _detect_key(p)
+            old = data.get(key) or {}
+            result = dict(old.get("result") or {})
+            result["vision_scores"] = scores
+            types = list(dict.fromkeys([*(old.get("types") or []), "vision"]))
+            data[key] = {"status": "done", "result": result,
+                         "updated_at": time.time(), "types": types}
+            _detections_save(data)
+            done += 1
+            on_progress(done / max(1, len(selected)))
+
+    task = await queue.submit(
+        "vision", f"智能识别 · 视觉任务 {rel or '根目录'} 第{page}页", rel, rel, job)
+    return {"taskId": task.id, "status": task.status, "total": total,
+            "page": page, "pages": pages, "labels": len(labels)}
+
+
+# ---------- 阶段 3/4：多引擎智能识别 ----------
+
+@app.get("/api/detectors/status")
+async def get_detectors_status():
+    """任务 2 各引擎就绪状态：CLIP / 物体 / 人脸 / 动作。"""
+    return detectors.status()
+
+
+class AIScanReq(BaseModel):
+    path: str = ""
+    page: int = 1
+    page_size: int = 20
+    force: bool = False
+
+
+@app.post("/api/ai/scan")
+async def run_ai_scan(req: AIScanReq):
+    """任务 2 统一入口：按本体库启用的模型标签调度各引擎，结果回填检测缓存。
+
+    分数写入 detection['ai_scores']（按 rule 分组），vision 同时兼容
+    vision_scores；tag_rules 的 vision/object/face/action 规则随即生效，
+    /api/metadata 与 /api/tags/scan 自动带出建议并回填同一列表。
+    已识别过的文件（mtime/size 未变）默认跳过，force=true 强制重算。
+    """
+    if req.page < 1 or not 1 <= req.page_size <= 200:
+        raise HTTPException(400, "page 从 1 起，page_size 1~200")
+    st = detectors.status()
+    # 引擎名 → 本体库 rule：status() 用 clip 表示 CLIP，规则引擎里叫 vision
+    engine_rule = {"clip": "vision", "object": "object",
+                   "face": "face", "action": "action"}
+    rules = {engine_rule.get(name, name)
+             for name, info in st["engines"].items() if info["ready"]}
+    if not rules:
+        raise HTTPException(503, "所有识别引擎均未就绪：" + st["engines"]["clip"]["reason"])
+
+    rel_dir = "" if req.path in ("", ".") else req.path
+    d = safe_resolve(rel_dir)
+    if not d.is_dir():
+        raise HTTPException(404, "目录不存在")
+    try:
+        videos = [item for item in sorted(d.iterdir(), key=lambda x: x.name.lower())
+                  if item.is_file() and item.suffix.lower() in VIDEO_EXTS
+                  and ".rot_tmp_" not in item.name
+                  and not item.name.startswith(".output_tmp_")]
+    except OSError as e:
+        raise HTTPException(500, f"读取目录失败: {e}")
+
+    total = len(videos)
+    pages = max(1, (total + req.page_size - 1) // req.page_size)
+    page = min(req.page, pages)
+    selected = videos[(page - 1) * req.page_size: page * req.page_size]
+    labels = [l for l in vocabulary.list_labels(enabled_only=True)
+              if l.get("rule") in rules]
+    if not labels:
+        raise HTTPException(400, "本体库中未启用任何模型标签，请先在「标签库」启用")
+    rel = rel_posix(d)
+
+    async def job(on_progress):
+        done = 0
+        for p in selected:
+            key = _detect_key(p)
+            cached = _detections_load().get(key) or {}
+            cached_result = cached.get("result") or {}
+            # 旧缓存只有 ai_scores 没有 ai_boxes，需要重算一次以补齐预览检测框
+            has_scores = bool(cached_result.get("ai_scores")) and "ai_boxes" in cached_result
+            if not req.force and has_scores:
+                done += 1
+                on_progress(done / max(1, len(selected)))
+                continue
+            scores, boxes = await asyncio.to_thread(
+                detectors.score_video, p, labels, True)
+            data = _detections_load()
+            old = data.get(key) or {}
+            result = dict(old.get("result") or {})
+            result["ai_scores"] = scores
+            result["ai_boxes"] = boxes
+            if "vision" in scores:
+                result["vision_scores"] = scores["vision"]
+            types = list(dict.fromkeys([*(old.get("types") or []), "ai"]))
+            data[key] = {"status": "done", "result": result,
+                         "updated_at": time.time(), "types": types}
+            _detections_save(data)
+            done += 1
+            on_progress(done / max(1, len(selected)))
+
+    task = await queue.submit(
+        "ai", f"智能识别 · AI 任务 {rel or '根目录'} 第{page}页", rel, rel, job)
+    return {"taskId": task.id, "status": task.status, "total": total,
+            "page": page, "pages": pages, "labels": len(labels),
+            "engines": sorted(rules)}
 
 
 # ---------- 视频流（支持 Range，供 <video> 播放） ----------

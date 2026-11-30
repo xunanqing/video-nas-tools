@@ -1,0 +1,12 @@
+# 智能识别可选依赖（阶段 2 CLIP + 阶段 4 多引擎检测）
+# 核心功能不依赖这些包；仅在启用 AI 识别标签时需要。
+# 安装：pip install -r requirements-smart.txt
+onnxruntime>=1.18
+numpy>=1.26
+Pillow>=10.0
+tokenizers>=0.15
+
+# 模型需另行下载到数据目录（不会被 Git 纳入版本库）：
+#   .workbuddy/models/clip/       CLIP 量化 ONNX（约 149MB）
+#   .workbuddy/models/detectors/  object.onnx + face.onnx（约 24MB）
+# 详见 README「启用 AI 多引擎识别」。

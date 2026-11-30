@@ -20,8 +20,13 @@
 | `app/config.py` | 根目录配置读写、ffmpeg 路径、视频扩展名与 MIME 映射 |
 | `app/ffmpeg_service.py` | ffmpeg/ffprobe 封装：探测、截取、旋转、拼接的参数构建与执行 |
 | `app/task_queue.py` | 异步任务队列（2 并发）、Task 数据模型、进度与状态 |
-| `app/tag_store.py` | 本地标签库：多来源、置信度、扩展 meta，智能标签扩展点 |
-| `app/dedup/` | 只读查重 CLI、Web 扫描、自动硬解／CPU 抽帧、灰度匹配与 SQLite 缓存 |
+| `app/tag_store.py` | 本地标签实例库（文件→标签）：多来源、置信度、扩展 meta |
+| `app/vocabulary.py` | 标签本体库：五类标签定义、规则/提示词/阈值/启停、正负样本沉淀与自动阈值校准（阶段 3） |
+| `app/tag_rules.py` | 智能标签规则引擎：只读文件名/元数据/检测结果生成建议，含 vision/object/face/action 规则（读 `detection['ai_scores']`，vision 兼容 `vision_scores`） |
+| `app/vision.py` | CLIP 零样本视觉识别（阶段 2，可选）：惰性加载 onnxruntime、224×224 抽帧打分、SQLite 向量缓存、缺依赖/模型时优雅降级 |
+| `app/detectors.py` | 阶段 4 多引擎框架：CLIP 视觉/动作多帧、YOLOv8n COCO 物体、YOLOv8n-face 人脸；统一 `score_video()` 按 rule 分组调度，缺依赖/模型优雅降级；`_decode_detections()` 保留多框，`_letterbox_box_to_frame()` 还原坐标供预览叠加 |
+| `requirements-smart.txt` | AI 识别可选依赖（onnxruntime/numpy/Pillow/tokenizers），核心功能不依赖；模型另放 `.workbuddy/models/` |
+| `app/dedup/` | 只读查重 CLI、Web 扫描、自动硬解／CPU 抽帧、灰度匹配与 SQLite 缓存；`extract_rgb_frames()` 供 CLIP 用、`extract_rgb_frames_contain()` 供检测用（letterbox 保留边缘物体）；`probe_video_size()` / `contain_geometry()` 提供检测框坐标还原参数 |
 | `dedup.bat` | Windows 查重 CLI 启动入口 |
 | `tests/test_dedup.py` | 查重单元测试与合成视频集成测试 |
 | `docs/video-dedup.md` | VDF 源码核查、查重路线及验证记录 |
@@ -29,7 +34,7 @@
 | `static/index.html` | 单页应用结构 |
 | `static/style.css` | 样式 |
 | `static/app.js` | 前端全部交互逻辑与状态 |
-| `settings.json` | 本地配置，包含根目录、工具路径、查重默认值与排除目录、并发设置、输出和缓存位置，被 `.gitignore` 忽略 |
+| `settings.json` | 本地配置，包含根目录、工具路径、查重默认值与排除目录、并发设置、输出和缓存位置，以及智能识别默认参数（`smart_page_size` / `smart_ai_enabled` / `preview_boxes` / `box_min_score`），被 `.gitignore` 忽略 |
 | `videos/` | 本地测试视频，被忽略 |
 | `.thumbnails/` | 缩略图缓存，被忽略 |
 | `.workbuddy/memory/` | 迭代工作日志（历史决策与踩坑记录），被忽略 |
@@ -68,8 +73,20 @@ python run.py
 | POST | `/api/concat` | 拼接任务（多文件、保留原文件） |
 | POST | `/api/batch` | 批量截取 / 旋转 |
 | GET / POST | `/api/metadata` | 完整元数据（容器/流标签、章节）/ 编辑元数据（走队列） |
-| GET / POST / DELETE | `/api/tags` | 标签读取（含建议）/ 新增 / 删除 |
+| GET / POST / DELETE | `/api/tags` | 标签读取（含建议）/ 新增（带 label_id 记正反馈）/ 删除（带 label_id 记负反馈） |
+| GET | `/api/tags/files?name=` | 反查某标签关联了哪些视频（相对路径列表） |
+| GET | `/api/tags/scan?path=&page=&page_size=` | 分页扫描目录生成建议（page 从 1 起、page_size 1~200）；始终 probe 元数据 + 检测缓存，与 `/api/metadata` 共用 `_suggest_for()` 保证命中一致；每页 probe 并发限 4，结果不落库，超大页码夹到末页 |
+| GET / POST | `/api/vocabulary` | 本体库列表（可按 category 筛选）/ 新建标签 |
+| PUT / DELETE | `/api/vocabulary/{label_id}` | 编辑标签（阈值/启停/提示词等）/ 删除标签 |
+| POST | `/api/vocabulary/{label_id}/feedback?accepted=` | 记录采纳/纠正反馈（可选 body: score/path），沉淀正负样本；样本不足时阈值 ±0.01，充足时按分布校准 |
+| GET | `/api/vocabulary/{label_id}/samples` | 查看某标签沉淀的正负反馈样本（路径+分数+时间） |
+| POST | `/api/vocabulary/{label_id}/calibrate?apply=` | 按样本分布给出/应用建议阈值；正负各 <3 条时不改动 |
+| POST | `/api/vocabulary/{label_id}/feedback/reset?clear_samples=` | 重置反馈计数，可选清空样本 |
 | GET / POST | `/api/detect` | 检测结果缓存读取 / 提交检测任务（黑帧/静音/场景） |
+| GET | `/api/vision/status` | CLIP 视觉引擎状态（阶段 2 兼容入口） |
+| POST | `/api/vision/scan` | 阶段 2 视觉识别兼容入口（前端已改用 `/api/ai/scan`） |
+| GET | `/api/detectors/status` | 各引擎就绪状态：clip / object / face / action + 缺项原因 |
+| POST | `/api/ai/scan` | 任务 2 统一入口（body: path/page/page_size/force）：按启用标签调度各引擎，分数写 `detection['ai_scores']`（vision 兼容 `vision_scores`），已有分数且文件未变则跳过，force 强制重算 |
 | POST | `/api/delete` | 批量移入回收站 |
 | POST | `/api/rename` | 批量重命名（`基础名_序号.扩展名`） |
 | GET / DELETE | `/api/tasks` | 任务列表 / 清除已完成任务 |
@@ -89,7 +106,17 @@ python run.py
 8. **目录弹框置顶**：PowerShell `FolderBrowserDialog` + C# 后台线程（`FindWindowEx("#32770")` → `SetWindowPos(HWND_TOPMOST)` → `AttachThreadInput` + `SetForegroundWindow`）。所有 P/Invoke 必须包 try-catch，否则异常会触发 Windows 错误报告（`wermgr.exe`）抢走焦点，导致弹框被浏览器遮挡。
 9. **任务队列**：内存态，默认 2 并发，可在配置中即时调整。缩减上限时已有任务继续运行。根目录外的截取和拼接结果可通过已完成的任务 ID 访问。服务重启后任务记录丢失，`clear()` 只清除已完成/失败任务。
 10. **前端**：原生 JS；`localStorage` 保存 `lastDir` 与 `showPreview`；静态资源 URL 带 `?v=` 破缓存，**修改前端后必须 bump `index.html` 中的版本号**；点击文件项即勾选并预览；拼接列表仅支持拖拽排序（无上下按钮）。
-11. **标签与智能标签扩展**：标签存于 `.workbuddy/tags.json`，按相对路径索引，与容器元数据解耦；每条标签含 `source`（manual/auto/detected/imported）、`confidence`、`meta`。智能标签后续只需在 `tag_store.suggest()` 接入规则/模型并返回同结构建议，前端与 API 无需改动。添加新来源时同步更新 `VALID_SOURCES`。
+11. **标签与智能标签**：实例库存于 `.workbuddy/tags.json`（按相对路径索引，与容器元数据解耦），每条含 `source`（manual/auto/detected/imported）、`confidence`、`meta`。本体库存于 `.workbuddy/vocabulary.json`，按 label id 索引，含 `category`（property/object/person/scene/action）、`rule`、`prompts`、`threshold`、`enabled`、`accepted`/`rejected`。`tag_store.suggest(rel, info, detection)` 委托 `tag_rules.suggest()`：无 info/detection 时只跑轻量规则（文件名/目录），`/api/metadata` 会带上 probe 元数据与检测结果缓存。视觉识别由 `tag_rules.r_vision()` 实现，读 `detection['vision_scores']`（兼容 `ai_scores.vision`）；物体/人脸/动作分别由 `r_object()` / `r_face()` / `r_action()` 读 `detection['ai_scores']`。采纳/删除自动标签时通过 `label_id` 写反馈并**传入分数与相对路径**；本体库 v4 起沉淀正负样本（每类上限 60、同文件正负互斥），样本充足后按分布自动校准阈值。
+   - **目录批量扫描**：统一入口 `_suggest_for(p, rel, info=None)` 同时被 `/api/metadata`（传已探测的 detailed info）和 `/api/tags/scan`（无 info 时探测 detailed=False）调用，保证「当前视频建议」与扫描结果命中一致（历史 bug：扫描快速模式不 probe 导致短视频标签缺失，已废除 deep 开关）。`/api/tags/scan?path=&page=&page_size=` 分页，仅 probe 当前页、`asyncio.Semaphore(4)` 限流，超大页码夹到末页；结果不落库，按需采纳。页码下拉 `scanPageSelect` 按 `scanMeta.pages` 动态生成、可直接选任意页，`renderPageSelect()` 在识别完成/清空结果时同步；「每页」框为可手动输入的 `input[type=text]` + 自绘 ▾ 菜单（快捷 20/50/100，`scanPageSizeMenu` / `scanPageSizeMenuBtn`）——**不要改用 `input[type=number]` + `datalist`**，Chrome 下不显示预设项（用户已反馈）；`getPageSize()` 夹取到 1~200 与后端 Query 约束一致；选「当前视频」只在扫描结果中高亮定位（已删除独立的「当前视频建议」区块）。反查用 `tag_store.files_with_tag(name)`（按标签名匹配，`/api/tags/files?name=`），本体库列表附带 `linked_count`。注意反查按「名称」而非 label_id，改名后旧实例标签不再关联。
+   - **智能识别 = 两项任务统一到一个按钮**：前端只有 `smartScanBtn`（🚀 智能识别），旧的 `scanDirBtn` / `visionScanBtn` 已删除；`runSmartRecognition(page)` 是**唯一入口**（打开面板、按钮、上一页/下一页、页码下拉、每页变更、标签库规则变更后都走它）。任务 1 调 `runDirectoryScan()`（`/api/tags/scan`）立即出规则建议；任务 2 提交 `/api/ai/scan` 后用 `pollVisionTask(taskId, {onDone, onFail})` 轮询任务队列，完成后 `await runDirectoryScan(scanMeta.page)` **重扫当前页把模型建议合并进同一个 `scanItems` 列表**（分数已落盘到 `detections.json` 的 `ai_scores`，无需回传）。`scanTaskProgress` 两个进度行由 `setScanTask('meta'|'vision', state, text)` 驱动；`recognitionRunning` 是唯一的 busy 锁，所有分页控件/按钮由 `syncScanControls()` 统一禁用，不要在各处单独 `disabled`。所有引擎未就绪时任务 2 标 `off`，任务 1 照常产出。关闭面板时若任务在跑，重开会置 `pendingRecognitionPage` 并在 `finishRecognition()` 里补跑第 1 页。建议 pill 上的「视 / 物 / 面 / 动 / 检」小标来自 `s.meta.rule`（vision/object/face/action/detection），由 `SRC_MARKS` 统一配置，用于区分两项任务与各引擎的贡献。
+   - **任务默认执行配置**：顶栏「配置」对话框的「智能识别默认参数」字段集写入 `settings.json`，字段为 `smart_page_size`（默认 20，**两项任务共用**）、`smart_ai_enabled`（默认 true，关闭时任务 2 标 `off`）、`preview_boxes`（默认 true）、`box_min_score`（默认 0.25）。`applySmartDefaults()` 在 `loadSettings()` 和配置保存成功后各调用一次；启动时把 `smart_page_size` 写入「每页」输入框。**不要给两个任务设独立每页数量**：那样任务 2 识别的视频与任务 1 的列表页码错位，建议无法回填同一批文件。
+   - **配置加载健壮性（已踩坑）**：`applySmartDefaults()` 曾引用合并重构前的旧变量 `scanRunning`（实际已改名 `recognitionRunning`），严格模式下抛 `ReferenceError`，被 `loadSettings()` 的 catch 捕获，现象是**刷新页面提示「读取设置失败」，但 `/api/settings` 本身返回 200**——纯前端运行时错误。修复后：`applySmartDefaults()` 用 `recognitionRunning`；`loadSettings()` 把 `applyDedupDefaults()` / `applySmartDefaults()` 包在独立 try/catch（失败仅 `console.warn`），避免可选 UI 控件问题误报核心配置读取失败；`applyPreviewBoxToggle()` 对 `boxOverlay` 判空。**教训：前端重构改名后要 grep 旧标识符残留（`grep -c "\b旧名\b" static/app.js`），`node --check` 只查语法、查不出未声明变量。**
+   - **三个侧栏面板互斥**：工具栏「视频查重 / 智能标签 / 标签库」通过 `closeSidePanels(keep)` 统一互斥（`closeXxx(false)` 不抢焦点）。智能标签只做扫描+打标；本体库管理（标签体系 CRUD / 启停 / 阈值 / 关联文件）独立在「📚 标签库」面板（`tagLibPanel`）。标签库改规则**不**自动重扫（`rescanCurrentPage()` 仅在 `smartTagActive` 时生效），回智能标签重新识别即生效。
+   - **CLIP 视觉识别（阶段 2）**：`app/vision.py` 惰性加载 onnxruntime + `vision_model_quantized.onnx` / `text_model_quantized.onnx` / `tokenizer.json`（模型目录 `DATA_DIR/.workbuddy/models/clip/`，可用 `VIDEO_NAS_CLIP_DIR` 覆盖），依赖或模型缺失时 `status()['ready']=False` 且所有函数安全返回空，阶段 1 不受影响。抽帧复用 `dedup.media.extract_rgb_frames()`（224×224 RGB、保持比例中心裁剪、硬解失败回退 CPU），最多 5 帧；图像向量按 `path|size|mtime_ns|model_version` 存 `.workbuddy/vision.sqlite3`，文本向量按 `label_id|prompts_hash` 缓存（改提示词才重算）。关键坑：CLIP cosine 实际匹配约 **0.25~0.30**，预置视觉标签阈值已从 0.32/0.35 迁移到 0.24~0.26（vocabulary v3）；`tokenizers>=0.23` 的 `encode_batch()` **不接受 padding/truncation 参数**，必须手动用 EOS(49407) 填充到固定长度。视觉分数写入 `detection['vision_scores']` 后，`/api/metadata` 与 `/api/tags/scan` 自动带出建议。模型文件约 149MB 已 Git 忽略，不进版本库；完整 `model.onnx` 未使用，勿下载。
+   - **阶段 3 反馈闭环**：`vocabulary.feedback(label_id, accepted, score=None, path=None)` 把分数沉淀到本体库标签的 `positive_samples`/`negative_samples`（每类上限 60、同文件正负互斥，字段 v1 已预留）。`_calibrate_entry()` 是**纯计算**函数（避免 `calibrate()` 重复 `_load()` 漏掉刚沉淀的本次样本），`calibrate()` 才负责读写。规则：正负各 ≥3 条；完全分离取 `(neg_max+pos_min)/2`，有重叠取 `(neg90+pos10)/2`；单次调整≤0.05（MAX_CALIBRATION_STEP）。样本不足时保留 ±0.01 微调手感。只有 `SCORE_RULES=(vision/object/face/action)` 参与校准，规则型标签分数固定不校准。`/api/tags` POST/DELETE 把建议 confidence 作为分数传入（删除时从 tag_store 原标签取回）。前端标签库显示「样本 +N/-M」和「校准」按钮，调用 `/api/vocabulary/{id}/calibrate`。
+   - **阶段 4 多引擎识别（不新增按钮）**：`app/detectors.py` 统一框架，`status()` 返回 clip/object/face/action 四引擎状态；`score_video()` 按 rule 分组调度，单引擎异常独立吞掉。物体=`object.onnx`（YOLOv8n COCO，导出输出 `[1,84,8400]`，解码先统一成 `[C,N]`，同类别取最高分不做 NMS）；人脸=`face.onnx`（输出 `[1,5,N]`，`face_only=True` 时分数取 `arr[4]`、标签名固定 `face`）；动作=复用 CLIP 图像向量但要求至少 `ACTION_MIN_FRAMES=2` 帧命中才给分（降低单帧误报）。本体库用 `ZH_TO_COCO` 把中文 prompts 映射到 COCO 类。**坑**：YOLO 必须逐帧推理，整批 `[5,3,640,640]` 会让 3D 张量转置错乱；检测抽帧用 `extract_rgb_frames_contain()`（letterbox 保留边缘物体），CLIP 用中心裁剪，不能混用。模型放 `.workbuddy/models/detectors/`，`VIDEO_NAS_DETECT_DIR` 可覆盖；人脸标签 `face` 默认 `enabled=False`（隐私）。
+   - **引擎名到 rule 的映射**：`detectors.status()['engines']` 的键是 `clip`，而本体库 rule 是 `vision`；`/api/ai/scan` 必须用 `engine_rule={"clip":"vision", ...}` 转换，否则 CLIP 标签被漏掉（已踩坑，labels 会从 14 变 8）。`ai_scores` 按 rule 分组存 `{vision:{...}, object:{...}, face:{...}, action:{...}}`，vision 同时写 `vision_scores` 保持兼容；文件 mtime/size 未变时默认跳过已识别文件，`force=true` 强制重算。旧缓存只有 `ai_scores` 没有 `ai_boxes` 时也会重算一次以补框。
+   - **预览检测框叠加**：`detectors._decode_detections()` 返回同类多框（`{name, score, box:[cx,cy,w,h]}` 归一化到 640 letterbox 画布），`score_video(..., collect_boxes=True)` 返回 `(scores, boxes)`，boxes 为 `[{t:秒, objects:[{name,label,score,box:[x1,y1,x2,y2]}]}]`，坐标由 `_letterbox_box_to_frame()` 用 `contain_geometry()` 的 scale/pad_x/pad_y 还原到原画面并归一化 0~1，按时间写入 `detection['ai_boxes']`。前端 `loadPreviewBoxes()` 通过 `/api/detect` 读取，`renderPreviewBoxes()` 按 `player.currentTime` 取最近采样帧，用 `videoWidth/videoHeight` 与 `clientWidth/clientHeight` 算 contain 区域后定位 `.detect-box`；`previewBoxToggle` 可随时关闭（`preview_boxes` 配置只决定初始值），任务 2 完成后会重刷当前预览视频的框。配置里 `box_min_score` 通过 `get_preferences()` 传入 `score_video()` 控制画框阈值。
 12. **智能检测**：`blackdetect` / `silencedetect` 的输出在 **stderr**，`run_ffmpeg()` 的 `-loglevel error` 会压制，故检测走独立 `_analyze()`（`-loglevel info`）+ 正则解析；正则中的 `_NUM` 必须是**非捕获组**，否则嵌套捕获会导致解包失败。检测结果按「路径+mtime+size」缓存于 `.workbuddy/detections.json`。
 
 ## 6. 当前进展
@@ -107,6 +134,11 @@ python run.py
 - 路径记忆、预览显隐、文件夹选择弹框置顶
 - 顶栏「配置」可筛选文件列表显示的视频扩展名，默认全选，设置保存在当前浏览器
 - 功能区 tabs：截取 / 旋转 / 删除 / 重命名 / 拼接 / 检测 / 元数据
+- 智能标签阶段 1：左侧工具栏「🏷️ 智能标签」面板，本体库五类标签 CRUD/启停、建议采纳、反馈校准，整目录分页扫描与标签反查
+- 智能标签阶段 2：CLIP 零样本视觉识别（可选依赖 + 本地量化模型），抽帧/向量缓存/视觉打分/建议联动已跑通
+- 智能识别两任务：按钮合并为「🚀 智能识别」，任务 1 规则扫描 + 任务 2 AI 多引擎识别，结果统一回填同一列表
+- 智能标签阶段 3：采纳/纠正沉淀正负样本，正负各 ≥3 时按分数分布自动校准阈值，标签库可查看样本数与手动校准
+- 智能标签阶段 4：任务 2 内多引擎识别——YOLOv8n COCO 物体检测、YOLOv8n-face 人脸检测（默认关闭）、CLIP 多帧动作识别；缺模型/依赖优雅降级
 
 已验证结论：
 
