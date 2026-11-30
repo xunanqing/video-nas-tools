@@ -162,6 +162,7 @@ python run.py
 - 修改后端 Python 代码后需**重启服务**；静态文件修改只需刷新浏览器（并 bump 版本号）。
 - 本地验证可使用 `videos/testdir/` 中的样片。
 - 提交前确认 `settings.json`、`videos/`、`.thumbnails/`、`.workbuddy/` 未被纳入版本控制。
+- 用户说「提交」时，完成本地 Git 提交后推送到对应远端分支。用户明确要求仅本地提交时，以该次要求为准。
 - 详细迭代历史见 `.workbuddy/memory/2026-11-27.md`。
 
 ## 9. 视频查重协作交接
