@@ -630,8 +630,6 @@ function syncScanControls() {
   $("scanPageSelect").disabled = busy;
   $("scanPageSize").disabled = busy;
   $("scanPageSizeMenuBtn").disabled = busy;
-  $("scanPrevBtn").disabled = busy || scanMeta.page <= 1;
-  $("scanNextBtn").disabled = busy || scanMeta.page >= scanMeta.pages;
   $("scanClearBtn").disabled = busy || !scanItems.length;
   const pending = pendingScanSuggestions().length;
   $("scanAcceptAllBtn").disabled = busy || !pending;
@@ -864,9 +862,6 @@ function clearScanResults() {
 
 function renderScanResults() {
   const box = $("scanResults");
-  const pager = $("scanPager");
-  pager.hidden = scanMeta.total === 0;
-  $("scanPageInfo").textContent = `第 ${scanMeta.page} / ${scanMeta.pages} 页 · 共 ${scanMeta.total} 个`;
   syncScanControls();
   $("scanRetainedCount").textContent = `已保留 ${scanItems.length} 个视频结果 · ${pendingScanSuggestions().length} 个待添加标签；翻页、关闭面板和刷新均保留，点击清空移除结果。`;
   $("scanFilters").hidden = !scanItems.length;
@@ -2359,8 +2354,6 @@ $("vocabStatusFilter").addEventListener("change", renderVocabulary);
 $("smartScanBtn").addEventListener("click", () => runSmartRecognition(scanMeta.page));
 $("scanClearBtn").addEventListener("click", clearScanResults);
 $("scanAcceptAllBtn").addEventListener("click", acceptAllScanSuggestions);
-$("scanPrevBtn").addEventListener("click", () => selectRecognitionPage(scanMeta.page - 1));
-$("scanNextBtn").addEventListener("click", () => selectRecognitionPage(scanMeta.page + 1));
 $("scanPageSelect").addEventListener("change", (e) => selectRecognitionPage(Number(e.target.value)));
 $("scanPageSize").addEventListener("change", () => {
   $("scanPageSize").value = getPageSize();
