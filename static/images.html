@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>IMAGE_TOOL · 图片整理工作台</title>
+    <link rel="stylesheet" href="/static/images.css?v=20261209d" />
+  </head>
+  <body>
+    <svg
+      class="icon-definitions"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+    >
+      <defs>
+        <symbol id="image" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="18" height="18" rx="4" />
+          <circle cx="8" cy="8" r="1.5" />
+          <path d="m3 17 6-6 4 4 3-3 5 5" />
+        </symbol>
+        <symbol id="grid" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="2" />
+          <rect x="14" y="3" width="7" height="7" rx="2" />
+          <rect x="3" y="14" width="7" height="7" rx="2" />
+          <rect x="14" y="14" width="7" height="7" rx="2" />
+        </symbol>
+        <symbol id="folder" viewBox="0 0 24 24">
+          <path
+            d="M3 7V5a2 2 0 0 1 2-2h5l3 4h6a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"
+          />
+        </symbol>
+        <symbol id="spark" viewBox="0 0 24 24">
+          <path
+            d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3ZM20 2v5M17.5 4.5h5"
+          />
+        </symbol>
+        <symbol id="search" viewBox="0 0 24 24">
+          <circle cx="10.5" cy="10.5" r="6.5" />
+          <path d="m16 16 5 5" />
+        </symbol>
+        <symbol id="arrow" viewBox="0 0 24 24">
+          <path d="M4 12h16m-6-6 6 6-6 6" />
+        </symbol>
+        <symbol id="history" viewBox="0 0 24 24">
+          <path d="M3 11a9 9 0 1 1 2 7M3 4v7h7m2-5v6l4 3" />
+        </symbol>
+        <symbol id="sliders" viewBox="0 0 24 24">
+          <path d="M4 7h16M4 17h16M8 4v6m8 4v6" />
+        </symbol>
+        <symbol id="check" viewBox="0 0 24 24">
+          <path d="m5 12 4 4L19 6" />
+        </symbol>
+        <symbol id="close" viewBox="0 0 24 24">
+          <path d="m6 6 12 12M6 18 18 6" />
+        </symbol>
+        <symbol id="chevron" viewBox="0 0 24 24">
+          <path d="m7 10 5 5 5-5" />
+        </symbol>
+        <symbol id="copy" viewBox="0 0 24 24">
+          <rect x="8" y="8" width="13" height="13" rx="3" />
+          <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+        </symbol>
+      </defs>
+    </svg>
+    <aside class="sidebar">
+      <details class="tool-switch">
+        <summary aria-label="切换图片或视频管理"><span class="brand-mark"><svg><use href="#image" /></svg></span><span>IMAGE_TOOL</span><svg class="chevron"><use href="#chevron" /></svg></summary>
+        <nav aria-label="工具切换"><a href="/images" aria-current="page">▧ 图片管理 <small>IMAGE_TOOL</small></a><a href="/">🎬 视频管理 <small>VIDEO_TOOL</small></a></nav>
+      </details>
+      <div class="mode-heading">显示模式</div>
+      <nav class="image-modes" aria-label="图片显示模式">
+        <button id="similarityMode" class="mode-button" aria-pressed="false"><svg><use href="#spark" /></svg><span>相似模式<small>查看相似结果与手动分组</small></span></button>
+        <button id="groupedMode" class="mode-button" aria-pressed="false"><svg><use href="#grid" /></svg><span>已分组<small>待确认自动组与手动组</small></span></button>
+        <button id="previewMode" class="mode-button active" aria-pressed="true"><svg><use href="#grid" /></svg><span>预览模式<small>全部图片与已有分组</small></span></button>
+      </nav>
+      <section class="directory-history" aria-label="扫描目录历史"><div class="mode-heading">扫描历史</div><div id="directoryHistory" class="history-list"><p class="history-empty">暂无扫描历史</p></div></section>
+      <div class="sidebar-bottom"><div class="source-box"><b id="sourceName">未选择图片目录</b><span id="sourcePath"></span></div><button id="chooseRoot" class="secondary full-width"><svg><use href="#folder" /></svg>选择目录</button></div>
+    </aside>
+    <main class="workspace">
+      <header class="image-toolbar" aria-label="图片工具栏">
+        <label class="search"><svg><use href="#search" /></svg><input id="searchInput" type="search" placeholder="搜索图片" aria-label="搜索图片" /></label>
+        <select id="sortSelect" aria-label="图片排序"><option value="date">拍摄时间顺序</option><option value="name">文件名顺序</option><option value="newest">最新在前</option><option value="resolution">分辨率优先</option><option value="manual">手动顺序</option></select>
+        <button id="refreshButton" class="icon-button" aria-label="刷新图片库" title="刷新">↻</button>
+        <label id="previewGroupsOption" class="preview-groups-option"><input id="previewGroupsToggle" type="checkbox" checked />显示已有分组</label>
+        <span id="recognitionSummary" class="recognition-summary" hidden></span><span id="visibleCount" class="image-count">0 张</span>
+        <span id="selectionCount" class="selection-count" hidden></span>
+        <button id="selectVisible" class="toolbar-text">全选</button><button id="clearSelection" class="toolbar-text" hidden>取消</button>
+        <span class="toolbar-spacer"></span>
+        <div id="taskPanel" class="compact-task" aria-live="polite" hidden><span id="taskTitle"></span><span id="taskCurrent" hidden></span><strong id="taskCount"></strong><progress id="taskProgress" max="1"></progress></div>
+        <button id="scanButton" class="secondary" disabled><svg><use href="#spark" /></svg>相似分组</button>
+        <button id="organizeButton" class="primary" disabled><span>合并所选图片</span></button>
+        <button id="confirmAllGroupsButton" class="primary" hidden disabled title="无需勾选，按组确认当前列表中的全部待确认组（包含每组全部图片）">全部确认</button>
+        <button id="batchConfirmButton" class="secondary" hidden disabled title="点击组全选，完整选中要确认的组；已确认组自动跳过">批量确认所选组</button>
+        <button id="trashButton" class="secondary danger" disabled>删除所选</button>
+        <details id="moreMenu" class="toolbar-more"><summary aria-label="更多图片操作" title="更多操作"><svg><use href="#sliders" /></svg></summary>
+          <div class="more-panel"><button id="migrationButton" class="more-action">迁移到 NAS</button><button id="rulesButton" class="more-action">分组参数</button><button id="undoButton" class="more-action" disabled>撤销上次修改</button><hr /><label><input id="recursiveInput" type="checkbox" checked />包含子目录</label><label>图片方向<select id="orientationFilter" aria-label="图片方向"><option value="">全部方向</option><option value="landscape">横图</option><option value="portrait">竖图</option><option value="square">方图</option></select></label><label>画廊密度<input id="densityInput" type="range" min="3" max="8" value="5" aria-label="画廊密度" /></label></div>
+        </details>
+      </header>
+      <p id="scanScope" class="scan-scope">扫描当前目录范围内全部图片，跳过手动组和已确认组</p>
+      <div id="notice" class="notice" role="status" hidden><span id="noticeText"></span><button id="noticeDismiss" class="icon-button" aria-label="关闭提示" title="关闭提示">×</button></div>
+      <div id="libraryLoading" class="library-loading" role="status" hidden><span class="spinner"></span>正在读取图片与拍摄时间，首次加载可能稍久…</div>
+      <section id="gallery" class="gallery" aria-label="图片画廊"></section>
+      <button id="loadMore" class="secondary load-more" hidden>继续加载图片</button>
+      <section id="emptyState" class="empty-state"><svg><use href="#image" /></svg><p>选择左侧目录，开始浏览图片</p><button id="emptyChoose" class="secondary">选择图片目录</button></section>
+    </main>
+    <dialog id="migrationDialog" class="dialog">
+      <form id="migrationForm">
+        <div class="dialog-title"><h2>迁移到 NAS</h2><button type="button" class="icon-button" data-close="migrationDialog" aria-label="关闭迁移设置">×</button></div>
+        <p class="dialog-description">全部图片确认后，移动当前目录的图片、视频及其他配套文件，跳过所有 _IMAGE_TOOL 备份目录并保留在本地。先复制并逐文件校验，再移除本地原件；保留文件名、拍摄时间和修改时间。目标已有同名文件夹时不覆盖。迁移成功后清除源目录旧任务与撤销记录，保留 NAS 上的确认分组。</p>
+        <label class="field-label" for="nasEntry">NAS 默认入口</label><div class="nas-entry-row"><input id="nasEntry" type="text" placeholder="NAS 服务器或共享路径" /><button id="saveNasEntry" type="button" class="secondary">保存入口</button></div>
+        <label class="field-label" for="migrationTarget">NAS 目标父目录</label><input id="migrationTarget" type="text" placeholder="例如：NAS 共享路径或映射盘目录" required style="width:100%" />
+        <button id="migrationBrowse" type="button" class="secondary">浏览目标目录</button>
+        <section id="nasBrowser" class="nas-browser" hidden><div class="nas-entry-row"><button id="nasParent" type="button">上一级</button><span id="nasCurrent"></span></div><div id="nasFolders" class="nas-folders"></div><button id="nasSelect" type="button" class="secondary">选择当前目录</button></section>
+        <p id="migrationSummary" class="small-note"></p><p id="migrationError" class="error-text" role="alert"></p>
+        <div class="dialog-actions"><button id="migrationRetry" type="button" hidden>继续上次迁移</button><button id="migrationPreview" type="submit">检查迁移范围</button><button id="migrationStart" class="primary" type="button" disabled>开始迁移</button></div>
+      </form>
+    </dialog>
+    <dialog id="rootDialog" class="dialog root-dialog">
+      <form id="rootForm">
+        <div class="dialog-title">
+          <div>
+            <p class="eyebrow">CONNECT A FOLDER</p>
+            <h2>选择图片目录</h2>
+          </div>
+          <button
+            type="button"
+            class="icon-button"
+            data-close="rootDialog"
+            aria-label="关闭目录设置"
+          >
+            ×
+          </button>
+        </div>
+        <p class="dialog-description">
+          图片目录独立保存，不会更改视频管理的根目录。
+        </p>
+        <label class="field-label">本地目录或 NAS 挂载路径</label>
+        <div class="path-row">
+          <input
+            id="rootPathInput"
+            type="text"
+            required
+            placeholder="例如 D:\Photos 或 /media/photos"
+            spellcheck="false"
+            aria-label="图片目录路径"
+          /><button id="browseRoot" type="button" class="secondary">
+            浏览
+          </button>
+        </div>
+        <p id="rootError" class="error-text" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" data-close="rootDialog">
+            取消</button
+          ><button class="primary" type="submit">保存并打开目录</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="rulesDialog" class="dialog"><form id="rulesForm"><div class="dialog-title"><h2>分组参数</h2><button type="button" class="icon-button" data-close="rulesDialog" aria-label="关闭分组设置">×</button></div><div class="similarity-settings-body">
+      <section class="grouping-rules"><div class="parameter-section-heading"><h3>分组规则</h3><span class="grid-fixed">固定 4×4 · 16块＋完整画面</span><input id="gridSizeInput" type="hidden" value="4" /></div><p class="parameter-note">先筛选回看范围内的候选组；开启颜色复核时，所有规则都需通过。下列规则按顺序判断，命中即归组；未启用的规则跳过。</p>
+      <ol class="rule-overview">
+        <li><span class="rule-number">1</span><div><label><input id="centerPriorityInput" type="checkbox" />中间竖条优先</label>
+<p>第2、3列同位置分块，达标块数足够即可归组。</p></div></li>
+
+        <li><span class="rule-number">2</span><div><label><input id="edgePriorityInput" type="checkbox" />周边高相似</label>
+<p>外圈12块跨位置比较，任意一对达标即可归组。</p></div></li>
+
+        <li><span class="rule-number">3</span><div><label><input id="shiftPriorityInput" type="checkbox" />偏移相似</label>
+<p>与前一张图片任意分块匹配，加入前图所在组。</p></div></li>
+
+        <li><span class="rule-number">4</span><div><label><input id="scalePriorityInput" type="checkbox" />近远景切换</label>
+<p>整图与11个局部窗口双向匹配，需同时通过三个门槛。</p></div></li>
+
+        <li><span class="rule-number">5</span><div><label><input id="textPriorityInput" type="checkbox" />底部文字相同</label>
+<p>底部文字一致，且整图相似度达到文字规则阈值。</p></div></li>
+
+        <li><span class="rule-number">6</span><div><strong>全画面回退</strong><p>前面均未命中时，按整图、对齐与跨位置加权判断。</p></div></li>
+</ol><label class="color-guard-switch"><input id="colorGuardInput" type="checkbox" /> 所有规则增加颜色一致性复核</label>
+</section>
+<div class="parameter-section-heading adjustment-heading"><h3>参数调整</h3><span>相似分不是概率 · 调整后保存生效</span></div><div class="parameter-sections">
+      <section class="parameter-section"><h3>候选与扫描</h3><div class="compact-parameter-grid"><label class="parameter-field" title="默认20；只与回看范围内仍有成员加入的组比较；连续长组可继续。0表示不限。仅限制候选，不限制扫描数量，也不按时间自动合组。">候选回看范围（张）<input id="candidateLookbackInput" type="number" min="0" max="10000" step="1" value="20" required /></label>
+<label class="parameter-field" title="默认0，扫描全部图片；可按需指定上限。旧自动组全部重算">新增扫描数量上限<input id="scanLimitInput" type="number" min="0" max="10000" step="1" value="0" required /></label>
+<label class="parameter-field" title="影响速度和内存，默认 2">推理批量大小<input id="inferenceBatchInput" type="number" min="1" max="8" step="1" value="2" required /></label>
+<label class="parameter-field" title="默认0.60；越高越少误合，也可能拆散光照变化较大的组">颜色一致性下限<input id="colorSimilarityMinInput" type="number" min="0" max="1" step="0.01" value="0.60" required /></label>
+</div><p class="parameter-note">回看按最近加入成员的位置计数；0不限。扫描上限0为全部，不按时间间隔合组。</p></section>
+
+      <section class="parameter-section"><h3>中间 / 周边 / 偏移</h3><div class="compact-parameter-grid"><label class="parameter-field" title="4×4中间两列8块；每块同时通过下限和自身阈值后计数">中间最少命中块数<input id="centerMinMatchesInput" type="number" min="1" max="16" step="1" value="3" required /></label>
+<label class="parameter-field" title="默认0.60；位置阈值更高时需达到更高值">中间计数块最低相似度<input id="centerBlockThresholdInput" type="number" min="0" max="1" step="0.01" value="0.60" required /></label>
+<label class="parameter-field" title="同时满足两块的独立阈值；局部天空/纯色也可能相似">周边高相似阈值<input id="edgeThresholdInput" type="number" min="0" max="1" step="0.01" value="0.90" required /></label>
+<label class="parameter-field">偏移相似阈值<input id="shiftThresholdInput" type="number" min="0" max="1" step="0.01" value="0.90" required /></label>
+</div><p class="parameter-note">中间每块需同时达到计数下限和自身阈值；周边与偏移也需通过各块阈值。</p></section>
+
+      <section class="parameter-section"><h3>近远景切换</h3><div class="compact-parameter-grid"><label class="parameter-field">近远景局部相似度<input id="scaleThresholdInput" type="number" min="0" max="1" step="0.01" value="0.80" required /></label>
+<label class="parameter-field">近远景整图最低相似度<input id="scaleGlobalMinInput" type="number" min="0" max="1" step="0.01" value="0.50" required /></label>
+<label class="parameter-field" title="三个门槛同时达到才加入组首图所在组；这不是概率。">局部比分整图至少提高<input id="scaleMinGainInput" type="number" min="0" max="1" step="0.01" value="0.10" required /></label>
+</div><p class="parameter-note">三个门槛同时达标才匹配。</p></section>
+
+      <section class="parameter-section"><h3>底部文字</h3><div class="compact-parameter-grid"><label class="parameter-field">文字规则整图阈值<input id="textGlobalThresholdInput" type="number" min="0" max="1" step="0.01" value="0.40" required /></label>
+<label class="parameter-field" title="包括右下角，按图片高度计算">底部文字区域高度（%）<input id="ocrBottomFractionInput" type="number" min="1" max="100" step="1" value="30" required /></label>
+<label class="parameter-field">文字最低可信度（%）<input id="ocrMinConfidenceInput" type="number" min="0" max="100" step="1" value="75" required /></label>
+<label class="parameter-field">相同文字最少字符<input id="ocrMinCharsInput" type="number" min="1" max="100" step="1" value="2" required /></label>
+</div><p id="ocrRuleStatus" class="parameter-note ocr-status">文字规则需要本地OCR模型</p></section>
+
+      <section class="parameter-section"><h3>全画面回退</h3><div class="compact-parameter-grid"><label class="parameter-field" title="越高越严格，默认 0.50">相似阈值（0～1）<input id="thresholdInput" type="number" min="0" max="1" step="0.01" value="0.50" required /></label>
+<label class="parameter-field" title="仅用于最后的全画面回退；快捷规则匹配组首图">组检查方式<select id="groupCheckInput"><option value="both">首图与中心均达标（默认）</option><option value="head">只检查首图</option><option value="center">只检查组中心</option></select></label>
+<label class="parameter-field" title="完整画面的整体相似度">整图权重（%）<input id="globalWeightInput" type="number" min="0" max="100" step="0.1" value="55" required /></label>
+<label class="parameter-field" title="对应位置的分块平均相似度">同位置权重（%）<input id="alignedWeightInput" type="number" min="0" max="100" step="0.1" value="15" required /></label>
+<label class="parameter-field" title="允许画面中的内容移动位置">跨位置权重（%）<input id="coverageWeightInput" type="number" min="0" max="100" step="0.1" value="30" required /></label>
+<label class="parameter-field" title="两个方向都需达标；16块的55%至少匹配9块">最低匹配块比例（%）<input id="blockMatchRatioInput" type="number" min="0" max="100" step="1" value="55" required /></label>
+</div><p class="parameter-note">总分＝整图×权重＋同位置均分×权重＋跨位置均分×权重；三项权重之和为100%。</p></section>
+</div>
+      <section class="parameter-section block-threshold-details"><h3>每块独立匹配阈值</h3><p class="parameter-note">按图片位置排列。跨位置匹配取两块阈值的较大值；浅色标记为中间两列。</p><div id="blockThresholdGrid" class="block-threshold-grid"><label id="blockThresholdCell1" class="parameter-field"><span id="blockThresholdLabel1">1 行 1 列</span><input id="blockThreshold1" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell2" class="parameter-field"><span id="blockThresholdLabel2">1 行 2 列</span><input id="blockThreshold2" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell3" class="parameter-field"><span id="blockThresholdLabel3">1 行 3 列</span><input id="blockThreshold3" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell4" class="parameter-field"><span id="blockThresholdLabel4">1 行 4 列</span><input id="blockThreshold4" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell5" class="parameter-field"><span id="blockThresholdLabel5">2 行 1 列</span><input id="blockThreshold5" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell6" class="parameter-field"><span id="blockThresholdLabel6">2 行 2 列</span><input id="blockThreshold6" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell7" class="parameter-field"><span id="blockThresholdLabel7">2 行 3 列</span><input id="blockThreshold7" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell8" class="parameter-field"><span id="blockThresholdLabel8">2 行 4 列</span><input id="blockThreshold8" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell9" class="parameter-field"><span id="blockThresholdLabel9">3 行 1 列</span><input id="blockThreshold9" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell10" class="parameter-field"><span id="blockThresholdLabel10">3 行 2 列</span><input id="blockThreshold10" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell11" class="parameter-field"><span id="blockThresholdLabel11">3 行 3 列</span><input id="blockThreshold11" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell12" class="parameter-field"><span id="blockThresholdLabel12">3 行 4 列</span><input id="blockThreshold12" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell13" class="parameter-field"><span id="blockThresholdLabel13">4 行 1 列</span><input id="blockThreshold13" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell14" class="parameter-field"><span id="blockThresholdLabel14">4 行 2 列</span><input id="blockThreshold14" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell15" class="parameter-field"><span id="blockThresholdLabel15">4 行 3 列</span><input id="blockThreshold15" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+<label id="blockThresholdCell16" class="parameter-field"><span id="blockThresholdLabel16">4 行 4 列</span><input id="blockThreshold16" type="number" min="0" max="1" step="0.01" value="0.25" required /></label>
+</div></section>
+<p class="parameter-note">已确认组和手动组保留。<span id="scanLimitHelp">默认扫描全部图片。</span></p><p id="similarityEngine" class="parameter-note"></p><p id="similaritySettingsError" class="error-text" role="alert"></p></div>
+      <div class="dialog-actions"><button id="resetSimilaritySettings" type="button">恢复默认</button><button id="saveSimilaritySettings" class="primary" type="submit">保存参数</button></div></form></dialog>
+    <dialog id="inspectDialog" class="inspect-dialog">
+      <button class="icon-button inspect-close" data-close="inspectDialog" aria-label="关闭图片预览"><svg><use href="#close" /></svg></button>
+      <div class="inspect-image"><button class="image-nav previous" id="previousImage" aria-label="上一张图片">‹</button><img id="inspectImage" alt="" /><button class="image-nav next" id="nextImage" aria-label="下一张图片">›</button></div>
+      <aside class="inspect-info"><h2 id="inspectName"></h2><a id="downloadImage" class="download-link" download>下载原图 ↗</a><details class="image-details"><summary>图片信息</summary><div class="preview-details"><p id="inspectPath" class="muted"></p><dl id="inspectMetadata"></dl><div id="inspectTags" class="inspect-tags"></div></div></details></aside>
+    </dialog>
+    <dialog id="planDialog" class="dialog plan-dialog">
+      <div class="dialog-title">
+        <div>
+          <p class="eyebrow">READY FOR YOUR NAS</p>
+          <h2>确认整组整理</h2>
+        </div>
+        <button
+          class="icon-button"
+          data-close="planDialog"
+          aria-label="关闭整理方案"
+        >
+          ×
+        </button>
+      </div>
+      <p class="dialog-description">
+        按方案保留或重命名文件，写入相同顺序的排序时间，让 NAS
+        按名称或拍摄时间呈现相同顺序。
+      </p>
+      <div class="plan-settings">
+        <label
+          >组内排序<select id="planSort">
+            <option value="date">拍摄时间（EXIF 优先）</option>
+            <option value="name">原文件名自然顺序</option>
+            <option value="resolution">分辨率从高到低</option>
+            <option value="manual">当前手动顺序</option>
+          </select></label
+        ><label
+          >文件名规则<select id="planPattern">
+            <option value="first_seq">首图文件名_00001</option>
+
+          </select></label
+        ><label
+          >排序起始时间<input
+            id="planStart"
+            type="datetime-local"
+            step="1" /></label
+        ><label
+          >起始序号<input
+            id="planNumber"
+            type="number"
+            min="1"
+            max="999999"
+            value="1" /></label
+        ><label
+          >每张图片间隔（秒）<input
+            id="planInterval"
+            type="number"
+            min="1"
+            max="86400"
+            value="1"
+        /></label>
+      </div>
+      <div class="metadata-options">
+        <label
+          ><input id="planExif" type="checkbox" checked /> 写入排序时间与标题
+          EXIF / XMP</label
+        ><label
+          ><input id="planMtime" type="checkbox" checked />
+          同步文件修改时间</label
+        ><button id="buildPlan" class="secondary">生成预览</button>
+      </div>
+      <p class="metadata-warning">
+        在原目录整理，不移动目录、不重新压缩图片。写入后会替换原拍摄时间及标题，并追加分组标签；执行前自动备份完整原图，可在「更多」中撤销上次修改。BMP
+        / GIF 仅同步文件修改时间。
+      </p>
+      <p id="planStatus" class="plan-status" role="status">
+        调整规则后，点击「生成预览」。
+      </p>
+      <div id="planTable" class="plan-table"></div>
+      <p id="planOutput" class="small-note"></p>
+      <div class="plan-confirm">
+        <label
+          ><input id="confirmPlan" type="checkbox" disabled />
+          我已核对文件名处理、排序时间及原图备份</label
+        ><button id="executePlan" class="primary" disabled>
+          应用到原图<svg><use href="#arrow" /></svg>
+        </button>
+      </div>
+    </dialog>
+    <div id="toast" class="toast" role="status" hidden></div>
+    <script src="/static/images.js?v=20261209d" defer></script>
+  </body>
+</html>

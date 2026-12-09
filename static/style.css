@@ -18,6 +18,14 @@ header {
   flex-shrink: 0;
 }
 .logo { font-weight: 700; font-size: 16px; white-space: nowrap; }
+.tool-switch { position: relative; flex-shrink: 0; }
+.tool-switch summary { cursor: pointer; list-style: none; padding: 8px 0; }
+.tool-switch summary::-webkit-details-marker { display: none; }
+.tool-switch summary span { margin-left: 10px; color: var(--muted); }
+.tool-switch nav { position: absolute; top: 42px; left: 0; width: 230px; padding: 7px; background: white; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 35px #0002; z-index: 100; }
+.tool-switch nav a { display: block; padding: 12px; color: var(--text); text-decoration: none; border-radius: 7px; }
+.tool-switch nav a:hover { background: #eff6ff; }
+.tool-switch nav small { float: right; font-size: 10px; color: var(--muted); }
 .root-setting { display: flex; gap: 8px; flex: 1; min-width: 200px; }
 .root-setting input {
   flex: 1; max-width: 420px; padding: 6px 10px; border: 1px solid var(--border);
@@ -622,3 +630,24 @@ legend { font-size: 13px; color: var(--muted); padding: 0 6px; }
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .toast.err { background: var(--red); }
+
+/* 视频方向检查 / 一键转正 */
+.orientation-dialog {
+  margin: auto; max-height: 88vh; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: var(--radius-lg, 12px);
+  padding: 20px; width: min(640px, 94vw);
+  background: var(--panel); color: var(--text); box-shadow: var(--shadow);
+}
+.orientation-dialog::backdrop { background: rgba(0,0,0,0.45); }
+.orientation-dialog h2 { font-size: 18px; margin: 0 0 10px; }
+.orientation-summary { font-size: 13px; color: var(--muted); margin: 0 0 12px; line-height: 1.5; }
+.orientation-list { max-height: 52vh; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; }
+.orientation-row {
+  display: flex; align-items: center; gap: 10px; padding: 6px 10px;
+  border-bottom: 1px solid var(--border); font-size: 13px;
+}
+.orientation-row:last-child { border-bottom: 0; }
+.orientation-row img { width: 36px; height: 36px; object-fit: cover; border-radius: 4px; flex-shrink: 0; background: var(--bg); }
+.orientation-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orientation-size { color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.orientation-failed { padding: 8px 10px; font-size: 12px; color: var(--red); }

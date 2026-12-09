@@ -4,11 +4,17 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Video NAS Tools</title>
-<link rel="stylesheet" href="/static/style.css?v=20261130af">
+<link rel="stylesheet" href="/static/style.css?v=20261209d">
 </head>
 <body>
 <header>
-  <div class="logo">🎬 Video NAS Tools</div>
+  <details class="tool-switch">
+    <summary class="logo" aria-label="切换图片或视频管理">🎬 VIDEO_TOOL <span>⌄</span></summary>
+    <nav aria-label="工具切换">
+      <a href="/" aria-current="page">🎬 视频管理 <small>VIDEO_TOOL</small></a>
+      <a href="/images">▧ 图片管理 <small>IMAGE_TOOL</small></a>
+    </nav>
+  </details>
   <div class="root-setting">
     <input id="rootInput" placeholder="NAS 视频根目录，如 D:\videos" spellcheck="false">
     <button id="pickBtn" class="btn" title="打开系统目录选择对话框">📂 浏览</button>
@@ -150,6 +156,16 @@
   </form>
 </dialog>
 
+<dialog id="orientationDialog" class="orientation-dialog" aria-labelledby="orientationTitle">
+  <h2 id="orientationTitle">视频方向检查</h2>
+  <p id="orientationSummary" class="orientation-summary">正在检查…</p>
+  <div id="orientationList" class="orientation-list"></div>
+  <div class="file-config-actions">
+    <button id="orientationCloseBtn" class="btn" type="button">关闭</button>
+    <button id="orientationApplyBtn" class="btn primary" type="button" disabled>🔄 一键全部转正（顺时针 90°）</button>
+  </div>
+</dialog>
+
 <main>
   <aside id="sidebar">
     <div class="sidebar-head">
@@ -176,6 +192,7 @@
           <option value="size-asc">最小优先</option>
         </select>
         <span id="fileCount" class="file-count">文件 0</span>
+        <button id="orientationBtn" class="btn ghost sm" title="检查当前目录视频的实际方向，一键把竖屏转为横向">📐 转正</button>
         <button id="clearCheckBtn" class="btn ghost sm" title="取消当前所有勾选">☒ 取消勾选</button>
         <button id="selectAllBtn" class="btn ghost sm" title="勾选/取消勾选全部视频文件">☑ 全选</button>
       </div>
@@ -507,6 +524,6 @@
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/static/app.js?v=20261130af"></script>
+<script src="/static/app.js?v=20261209d"></script>
 </body>
 </html>

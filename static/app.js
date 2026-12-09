@@ -1436,7 +1436,7 @@ function renderFiles() {
     if (state.view === "grid") {
       return `<div class="grid-item${active}" data-p="${f.path}">
         <input type="checkbox" ${checked} data-cb="${f.path}">
-        <img src="/api/thumbnail?path=${encodeURIComponent(f.path)}&v=${state.thumbVersion}" alt="" loading="lazy" draggable="false">
+        <img src="/api/thumbnail?path=${encodeURIComponent(f.path)}&v=${f.ctime || state.thumbVersion}" alt="" loading="lazy" draggable="false">
         <div class="grid-name" title="${esc(f.path)}">${esc(f.name)}</div>
         <div class="grid-size">${fmtSize(f.size)}</div>
       </div>`;
@@ -1816,11 +1816,10 @@ async function doBatch(action) {
     Object.assign(body, { start, end });
   } else {
     body.degree = state.rotateDegree;
-    // 旋转会原地替换文件：若当前预览的文件在批次中，先停播释放文件句柄
+    // 旋转会原地替换文件：若当前预览的文件在批次中，先停播释放文件句柄。
+    // 保留 selectedFile 引用，pollTasks 才能在任务完成后识别并自动重播最新画面。
     if (state.selectedFile && paths.includes(state.selectedFile.path)) {
       stopPlayer();
-      state.selectedFile = null;
-      updateWorkspace();
     }
   }
   try {
@@ -1829,6 +1828,7 @@ async function doBatch(action) {
       body: JSON.stringify(body),
     });
     toast(`已提交 ${r.count} 个${action === "cut" ? "截取" : "旋转"}任务`);
+    clearSelection();  // 任务已提交，自动取消勾选，避免对同一文件重复操作
     pollTasks();
   } catch (e) { toast(e.message, true); }
 }
@@ -1849,6 +1849,7 @@ async function doDelete() {
     });
     if (r.failed) toast(`已删除 ${r.deleted} 个，${r.failed} 个失败：${r.errors[0] || ""}`, true);
     else toast(`已删除 ${r.deleted} 个文件（已移入回收站）`);
+    clearSelection();  // 删除完成后取消勾选（失败项也一并取消，避免误操作残留文件）
     await browse(state.currentDir);
   } catch (e) { toast("删除失败: " + e.message, true); }
 }
@@ -1937,6 +1938,7 @@ async function doConcat() {
       body: JSON.stringify({ paths, mode }),  // name 留空：后端用第一个文件名 + _拼接
     });
     toast(`已提交拼接任务：${r.output.split(/[\\/]/).pop()}`);
+    clearSelection();  // 任务已提交，自动取消勾选
     pollTasks();
   } catch (e) { toast("拼接失败: " + e.message, true); }
 }
@@ -2200,9 +2202,11 @@ async function pollTasks() {
         }
         state.thumbVersion++;  // 递增版本号，刷新缩略图（破浏览器缓存）
         await browse(state.currentDir);
-        if (related && state.files.some((f) => f.path === cur))
-          await selectFile(cur, true);  // force 破缓存
-        else if (cur && !state.files.some((f) => f.path === cur))
+        if (related && state.files.some((f) => f.path === cur)) {
+          // 仅重播刷新画面，不重新勾选（保持"任务后自动取消勾选"）
+          state.selectedFile = state.files.find((f) => f.path === cur);
+          await showVideoPreview(state.selectedFile, true);  // force 破缓存
+        } else if (cur && !state.files.some((f) => f.path === cur))
           toast("预览文件已不存在，已刷新列表", true);
         // 检测/元数据任务完成后刷新当前面板（无需重播视频）
         if (fresh.some((t) => t.kind === "detect") && currentOp() === "detect")
@@ -2469,6 +2473,87 @@ function clearSelection() {
   updateBatchCount();
 }
 $("clearCheckBtn").addEventListener("click", clearSelection);
+
+/* ---------- 视频方向检查 / 一键转正 ---------- */
+let orientationResult = null;  // 最近一次检查结果（含需转正列表）
+
+async function checkOrientation() {
+  const btn = $("orientationBtn");
+  const summary = $("orientationSummary");
+  const list = $("orientationList");
+  const apply = $("orientationApplyBtn");
+  btn.disabled = true;
+  apply.disabled = true;
+  orientationResult = null;
+  summary.textContent = "正在检查当前目录所有视频的方向，请稍候…";
+  list.innerHTML = "";
+  $("orientationDialog").showModal();
+  try {
+    const r = await api("/api/orientation/check", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: state.currentDir || "" }),
+    });
+    orientationResult = r;
+    const lines = [
+      `共检查 ${r.total} 个视频：横向 ${r.landscape_count} 个，竖屏 ${r.portrait_count} 个`
+      + (r.failed_count ? `，探测失败 ${r.failed_count} 个` : "") + "。",
+    ];
+    if (!r.portrait_count) lines.push("没有需要转正的竖屏视频。");
+    else lines.push("下列竖屏视频可一键顺时针旋转 90° 转为横向（无损，仅写旋转元数据）：");
+    summary.textContent = lines.join(" ");
+
+    const rows = r.portrait.map((f) => {
+      const size = f.display_width && f.display_height
+        ? `${f.display_width}×${f.display_height}` : "未知";
+      return `<div class="orientation-row">
+        <img src="/api/thumbnail?path=${encodeURIComponent(f.path)}" alt="" loading="lazy">
+        <span class="orientation-name" title="${esc(f.path)}">${esc(f.name)}</span>
+        <span class="orientation-size">${esc(size)}</span>
+      </div>`;
+    });
+    list.innerHTML = rows.join("")
+      + (r.failed.length ? `<div class="orientation-failed">探测失败：${esc(r.failed.map((f) => f.name).join("、"))}</div>` : "");
+    apply.disabled = r.portrait_count === 0;
+  } catch (e) {
+    summary.textContent = "检查失败: " + e.message;
+    toast("方向检查失败: " + e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function applyOrientation() {
+  if (!orientationResult?.portrait?.length) return;
+  const paths = orientationResult.portrait.map((f) => f.path);
+  const apply = $("orientationApplyBtn");
+  apply.disabled = true;
+  apply.textContent = `正在提交 ${paths.length} 个转正任务…`;
+  try {
+    // /api/batch 单次最多 200 个，分批提交
+    const BATCH = 200;
+    let submitted = 0;
+    for (let i = 0; i < paths.length; i += BATCH) {
+      await api("/api/batch", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rotate", paths: paths.slice(i, i + BATCH),
+                               degree: 90, lossless: true }),
+      });
+      submitted += Math.min(BATCH, paths.length - i);
+    }
+    $("orientationDialog").close();
+    toast(`已提交 ${submitted} 个转正任务`);
+    pollTasks();
+  } catch (e) {
+    toast("转正任务提交失败: " + e.message, true);
+  } finally {
+    apply.textContent = "🔄 一键全部转正（顺时针 90°）";
+    apply.disabled = false;
+  }
+}
+
+$("orientationBtn").addEventListener("click", checkOrientation);
+$("orientationCloseBtn").addEventListener("click", () => $("orientationDialog").close());
+$("orientationApplyBtn").addEventListener("click", applyOrientation);
 
 /* 已选择面板：功能标签切换 + 各功能独立折叠 */
 $("opTabs").querySelectorAll(".op-tab").forEach((tab) => {

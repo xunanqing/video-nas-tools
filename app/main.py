@@ -20,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import detection_store
+from . import image_api
+from . import image_tool
 from . import detectors
 from . import ffmpeg_service as ff
 from . import smart_labels
@@ -36,6 +38,7 @@ from .dedup.web import DISPLAY_LIMIT, invalidate_features, scan_folder
 from .task_queue import Task, TaskQueue, TaskResult, TaskStatus
 
 app = FastAPI(title="Video NAS Tools")
+app.include_router(image_api.router)
 queue = TaskQueue(workers=2)
 pending_outputs: set[Path] = set()
 dedup_lock = asyncio.Lock()
@@ -91,6 +94,11 @@ def require_video(p: Path) -> Path:
 @app.get("/")
 async def index():
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/images")
+async def image_workspace():
+    return FileResponse(STATIC_DIR / "images.html")
 
 
 # ---------- 设置 ----------
@@ -637,6 +645,8 @@ async def list_files(path: str = Query("")):
                     "path": rel_posix(item),
                     "size": st.st_size,
                     "mtime": int(st.st_mtime),
+                    # 旋转会写回原 mtime，但 ctime 必然变化——用于缩略图破浏览器缓存
+                    "ctime": st.st_ctime_ns,
                 })
         except OSError:
             continue  # 无权限等，跳过
@@ -714,7 +724,7 @@ async def thumbnail(path: str):
         finally:
             temp.unlink(missing_ok=True)
     return FileResponse(out, media_type="image/jpeg",
-                        headers={"Cache-Control": "public, max-age=86400"})
+                        headers={"Cache-Control": "public, max-age=300, must-revalidate"})
 
 
 class ThumbInvalidateReq(BaseModel):
@@ -1330,6 +1340,10 @@ class BatchReq(BaseModel):
     lossless: bool = True
 
 
+class OrientationReq(BaseModel):
+    path: str = ""  # 相对根目录的目录路径，空为根目录
+
+
 async def submit_cut(rel: str, start: float, end: float, lossless: bool):
     src = require_video(safe_resolve(rel))
     if end <= start:
@@ -1465,6 +1479,91 @@ async def batch(req: BatchReq):
     return {"count": len(tasks), "tasks": tasks}
 
 
+@app.post("/api/orientation/check")
+async def check_orientation(req: OrientationReq):
+    """检查当前目录所有视频的实际显示方向，返回需转正（竖屏）的文件。
+
+    显示方向 = 编码宽高经 rotation 交换后的结果；顺时针 90° 可把任意
+    竖屏（显示高 > 宽）转为横屏。仅探测不修改，探测失败的文件单独列出。
+    """
+    rel = "" if req.path in ("", ".") else req.path
+    d = safe_resolve(rel)
+    if not d.is_dir():
+        raise HTTPException(404, "目录不存在")
+
+    candidates = []
+    for item in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+        try:
+            if item.is_file() and item.suffix.lower() in VIDEO_EXTS \
+                    and ".rot_tmp_" not in item.name and not item.name.startswith(".output_tmp_"):
+                candidates.append(item)
+        except OSError:
+            continue
+
+    # 用线程池 + 同步 ffprobe：Windows 上大量 asyncio 子进程会累积未释放句柄，
+    # 导致同一进程内后续 probe 全部失败（rc=5 无输出）。同步 subprocess.run 无此问题。
+    # 注意：该环境的 ffprobe 并发调用会失败（rc=5 无输出），必须串行探测。
+    sem = asyncio.Semaphore(1)
+
+    def probe_sync(p: Path) -> dict:
+        try:
+            cmd = [media_tools()[1], "-v", "error", "-print_format", "json",
+                   "-show_format", "-show_streams", str(p)]
+            raw = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            if raw.returncode != 0:
+                raise RuntimeError(f"ffprobe rc={raw.returncode}: "
+                                   f"{raw.stderr.decode(errors='replace')[:200]}")
+            data = json.loads(raw.stdout.decode(errors="replace"))
+            v_stream = next((s for s in data.get("streams", [])
+                             if s.get("codec_type") == "video"), None)
+            if not v_stream:
+                raise RuntimeError("没有视频流")
+            width = int(v_stream.get("width") or 0)
+            height = int(v_stream.get("height") or 0)
+            rotation = 0
+            for sd in v_stream.get("side_data_list", []):
+                if "rotation" in sd:
+                    rotation = int(sd["rotation"]) % 360
+                    break
+        except Exception as exc:  # noqa: BLE001
+            return {"path": rel_posix(p), "name": p.name, "error": str(exc)[:200]}
+
+        # 与 dedup.media.probe_video_size 一致：旋转 90/270 时宽高互换
+        if rotation % 180 == 90:
+            display_w, display_h = height, width
+        else:
+            display_w, display_h = width, height
+        return {
+            "path": rel_posix(p),
+            "name": p.name,
+            "width": width,
+            "height": height,
+            "rotation": rotation,
+            "display_width": display_w,
+            "display_height": display_h,
+            "portrait": bool(display_h > display_w),
+            "size": int(data.get("format", {}).get("size") or 0),
+        }
+
+    async def inspect(p: Path) -> dict:
+        async with sem:
+            return await asyncio.to_thread(probe_sync, p)
+
+    results = await asyncio.gather(*(inspect(p) for p in candidates))
+    upright = [r for r in results if not r.get("portrait") and not r.get("error")]
+    portrait = [r for r in results if r.get("portrait")]
+    failed = [r for r in results if r.get("error")]
+    return {
+        "path": rel,
+        "total": len(results),
+        "landscape_count": len(upright),
+        "portrait_count": len(portrait),
+        "failed_count": len(failed),
+        "portrait": portrait,   # 显示为竖屏、需顺时针 90° 转正
+        "failed": failed,
+    }
+
+
 # ---------- 视频拼接 ----------
 
 class ConcatReq(BaseModel):
@@ -1564,6 +1663,7 @@ async def clear_tasks():
 @app.on_event("startup")
 async def on_startup():
     global dedup_state, dedup_review
+    await asyncio.to_thread(image_tool.recover_jobs)
     await queue.set_workers(get_preferences()["processing_workers"])
     await asyncio.to_thread(migrate_media_stores)
     root = get_root()

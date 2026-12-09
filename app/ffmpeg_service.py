@@ -15,7 +15,8 @@ async def probe(path: Path, detailed: bool = False) -> dict:
         cmd.append("-show_chapters")
     cmd.append(str(path))
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        *cmd, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, err = await proc.communicate()
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe 失败: {err.decode(errors='replace')[:500]}")

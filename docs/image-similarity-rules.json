@@ -1,0 +1,131 @@
+{
+  "version": "six-stage-v5-recent",
+  "recorded_date": "2026-12-08",
+  "order": [
+    "central",
+    "perimeter",
+    "offset",
+    "scale",
+    "text",
+    "full_frame"
+  ],
+  "parameters_location": "settings.json -> image_similarity",
+  "implementation": "app/image_matching.py",
+  "rules": [
+    {
+      "id": "central",
+      "enabled_parameter": "center_priority",
+      "reference": "group first image",
+      "regions": "4x4 columns 2 and 3, 8 tiles",
+      "matching": "same-position cosine >= max(center_block_threshold, both independent tile cutoffs)",
+      "accept_parameter": "center_min_matches",
+      "configured_value": 3,
+      "allowed_alternative": 4,
+      "legacy_ignored": [
+        "center_threshold",
+        "center_match_ratio"
+      ],
+      "block_floor_parameter": "center_block_threshold",
+      "configured_block_floor": 0.6
+    },
+    {
+      "id": "perimeter",
+      "enabled_parameter": "edge_priority",
+      "reference": "group first image",
+      "regions": "outer ring, 12 tiles in 4x4",
+      "matching": "any pair, one tile from each image; cross-position allowed; also obey both independent tile cutoffs",
+      "threshold_parameter": "edge_threshold",
+      "configured_value": 0.9
+    },
+    {
+      "id": "offset",
+      "enabled_parameter": "shift_priority",
+      "reference": "immediately previous successfully processed pending image in chronological order, not group anchor",
+      "regions": "all 16 tiles",
+      "matching": "any cross-position pair >= max of threshold and independent tile cutoffs; joins previous image group",
+      "threshold_parameter": "shift_threshold",
+      "configured_value": 0.9
+    },
+    {
+      "id": "scale",
+      "enabled_parameter": "scale_priority",
+      "reference": "group first image; bidirectional whole-to-region comparison",
+      "regions": "11 EXIF-oriented windows: four quadrants, centered half/three-quarter views, half/three-quarter vertical strips, top/middle/bottom horizontal halves",
+      "thresholds": {
+        "scale_threshold": 0.8,
+        "scale_global_min": 0.5,
+        "scale_min_gain": 0.1
+      },
+      "matching": "global cosine >= scale_global_min AND maximum full-to-window cosine >= scale_threshold AND window minus global >= scale_min_gain; common color guard still applies",
+      "cache_signature": "dino-scale-eleven-windows-v2|DINO model signature",
+      "lazy": "only after central/perimeter/offset fail and global floor passes; independent crop cache; failures warn and fall through",
+      "evidence": [
+        "direction",
+        "region",
+        "box",
+        "similarity",
+        "global_similarity",
+        "gain",
+        "reference"
+      ],
+      "default_enabled": false,
+      "local_configuration_enabled": true,
+      "per_block_cuts": "16 block thresholds apply to original grid, not these separate 11 windows"
+    },
+    {
+      "id": "text",
+      "enabled_parameter": "text_priority",
+      "reference": "group first image",
+      "region_parameter": "ocr_bottom_fraction",
+      "configured_region_fraction": 0.3,
+      "ocr": "local RapidOCR 3.10, bundled ONNX models",
+      "text_equality": "any complete recognized line equal after NFKC/casefold and removal of punctuation/whitespace; no fuzzy match",
+      "min_chars_parameter": "ocr_min_chars",
+      "configured_min_chars": 2,
+      "confidence_parameter": "ocr_min_confidence",
+      "configured_confidence": 0.75,
+      "global_similarity_parameter": "text_global_threshold",
+      "configured_global_similarity": 0.4,
+      "global_metric": "cosine of full-frame DINO vector; not weighted grid score or probability"
+    },
+    {
+      "id": "full_frame",
+      "reference": "group_check: head/both/center",
+      "matching": "existing global/aligned/coverage weights + local cutoffs + block_match_ratio, then total threshold"
+    }
+  ],
+  "notes": [
+    "Shortcuts are evaluated by stage across all current group anchors; first accepted stage wins.",
+    "Offset does not compare other group anchors, only previous pending image; chain merging is possible by design.",
+    "Group-check head/both/center applies to full-frame fallback only.",
+    "First photo creates a group. OCR is lazy, empty results cached; missing/failed OCR records rule_warnings and other rules continue.",
+    "Every scan stores version, order, parameters and per-photo evidence. Existing manual/confirmed groups are skipped.",
+    "No scans, confirmations or original writes are triggered by changing parameters.",
+    "Cosine thresholds are scores, not probabilities.",
+    "Scale matching reuses DINOv2 image content features, adds no identity or face recognition model. Current local conservative scale configuration is enabled only for future explicit scans; existing groups remain unchanged."
+  ],
+  "common_guard": {
+    "enabled_parameter": "color_guard",
+    "threshold_parameter": "color_similarity_min",
+    "configured_value": 0.6,
+    "region": "EXIF-oriented width25%-75%, height15%-85%",
+    "metric": "dot product of square-root normalized HSV12x4x4 histograms",
+    "effect": "every rule, including fallback, requires color agreement with group first image; never accepts by color alone",
+    "cache_signature": "color-hsv12x4x4-body25-75x15-85-v1"
+  },
+  "candidate_scope": {
+    "parameter": "candidate_lookback",
+    "default": 20,
+    "zero": "all previously created automatic groups",
+    "unit": "positions in the current chronological pending-image sequence, not seconds or page size",
+    "eligibility": "current_position - group_last_successful_member_position <= candidate_lookback",
+    "applies_to": "all six visual stages, before color/region/text/scale matching",
+    "continuous_groups": "last activity advances on every accepted member, so group length is not capped",
+    "evidence": [
+      "candidate_lookback",
+      "candidate_count",
+      "candidate_age"
+    ],
+    "protected_groups": "manual/confirmed groups remain skipped; pending automatic groups are rebuilt only on explicit scan"
+  }
+}

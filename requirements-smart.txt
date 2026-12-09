@@ -5,6 +5,7 @@ onnxruntime>=1.18
 numpy>=1.26
 Pillow>=10.0
 tokenizers>=0.15
+rapidocr>=3.10,<4  # 图片底部文字识别；包内自带本地 ONNX 模型
 
 # 模型需另行下载到数据目录（不会被 Git 纳入版本库）：
 #   .workbuddy/models/clip/       CLIP 量化 ONNX（约 149MB）
